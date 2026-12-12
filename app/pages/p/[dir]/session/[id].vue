@@ -994,9 +994,34 @@ async function abort() {
  * has a real inbox id) it is read-only: the run is about to pick it up, and
  * the inbox cancel route has no legacy equivalent to proxy to.
  */
-function cancelPendingSteer(item: { id: string; localId?: string }) {
-  if (!item.localId) return
+/**
+ * Take a waiting steer back: cancel it in opencode's inbox when the server
+ * already owns it, drop the row either way, and put the text back in the prompt
+ * box so it can be edited and sent again.
+ */
+async function recallSteer(item: { id: string; localId?: string; text: string }) {
+  const wasAdmitted = !item.localId
   pendingSteers.value = pendingSteers.value.filter((p) => p.id !== item.id)
+  promptSeed.value = { text: item.text, ts: Date.now() }
+  if (!wasAdmitted) return
+  try {
+    await api.cancelInbox(sessionId.value, item.id)
+  } catch (e) {
+    // the run may have picked it up in the meantime: it is in the transcript now
+    toast.add({
+      title: 'Could not take that steer back',
+      description: String((e as { data?: { message?: string } })?.data?.message || e),
+      color: 'warning'
+    })
+    syncMessages(300)
+  }
+}
+
+/** Move a queued follow-up back into the prompt box to edit and resend it. */
+function recallFollowUp(index: number) {
+  const [item] = queue.value.splice(index, 1)
+  if (!item) return
+  promptSeed.value = { text: item.text, ts: Date.now() }
 }
 
 // current activity while busy: last running tool, else reasoning/thinking
@@ -1343,14 +1368,14 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
                 <div v-if="item.files" class="text-[10px] text-dimmed">{{ item.files }} attachment{{ item.files > 1 ? 's' : '' }}</div>
               </div>
               <UButton
-                v-if="item.localId"
-                icon="i-lucide-x"
+                icon="i-lucide-undo-2"
                 size="xs"
                 color="neutral"
                 variant="ghost"
-                class="relative oc-tap-zone"
-                aria-label="Discard this steer"
-                @click="cancelPendingSteer(item)"
+                class="relative oc-tap-zone shrink-0"
+                aria-label="Move back to the input box"
+                title="Move back to the input box to edit it"
+                @click="recallSteer(item)"
               />
             </div>
           </div>
@@ -1367,6 +1392,16 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
             >
               <UIcon name="i-lucide-clock" class="size-3.5 text-dimmed shrink-0" />
               <span class="truncate flex-1 font-mono text-muted">{{ item.text }}</span>
+              <UButton
+                icon="i-lucide-undo-2"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                class="relative oc-tap-zone"
+                aria-label="Move back to the input box"
+                title="Move back to the input box to edit it"
+                @click="recallFollowUp(i)"
+              />
               <UButton
                 icon="i-lucide-x"
                 size="xs"

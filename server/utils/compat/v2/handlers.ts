@@ -1092,6 +1092,17 @@ export function createV2Handler(deps: {
       await ctx.call(`/api/session/${enc(ctx.params.id!)}/interrupt`, { method: 'POST' })
       return true
     }],
+    // Dub a prompt back out of the session inbox before the run picks it up.
+    // 1.18/1.19 have no inbox (nothing ever waits there), so it is a no-op.
+    ['DELETE', 'session/:id/inbox/:inboxID', async (ctx) => {
+      if (two()) {
+        await ctx.call(
+          `/api/session/${enc(ctx.params.id!)}/inbox/${enc(ctx.params.inboxID!)}`,
+          { method: 'DELETE' }
+        )
+      }
+      return true
+    }],
     ['GET', 'session/:id/message', (ctx) => {
       const limit = Math.floor(Number(ctx.req.query.limit))
       return legacyMessages(ctx, ctx.params.id!, limit > 0 ? limit : undefined)
