@@ -47,6 +47,8 @@ const emit = defineEmits<{
     delivery?: 'steer' | 'queue'
   }]
   abort: []
+  /** the seed above was put into the input: the parent can drop it */
+  seedConsumed: []
   refreshProviders: []
 }>()
 const toast = useToast()
@@ -398,20 +400,6 @@ function pickCommand(name: string) {
   ;(document.activeElement as HTMLElement)?.blur?.()
 }
 
-watch(() => props.seed, (seed) => {
-  if (!seed) return
-  if (seed.text) text.value = seed.text
-  // a recalled prompt brings its attachments along: a follow-up made only of
-  // files has no text at all, and dropping its files would lose the message
-  if (seed.files?.length) {
-    attachments.value = seed.files.map((f) => ({ ...f, size: f.size ?? dataUrlSize(f.url) }))
-  }
-  // `@` mentions are parts, not text: their picker selections must come back
-  // too, or resending would drop the file/agent parts opencode was given
-  if (seed.picked?.length) picked.value = seed.picked.map((p) => ({ ...p }))
-  nextTick(() => (document.querySelector('textarea') as HTMLTextAreaElement | null)?.focus())
-})
-
 /** Byte length of a data URL payload, for the "x KB" hint on a restored file. */
 function dataUrlSize(url: string) {
   const comma = url.indexOf(',')
@@ -427,6 +415,26 @@ const picked = ref<PickedMention[]>([])
 const dismissedAt = ref<number | null>(null)
 const activeMention = ref(0)
 const { files: fileHits, loading: filesLoading, search: searchFiles } = useMentionSearch(() => props.directory)
+
+// ---- recalled prompts: replace the whole draft, including on mount ----
+// (the composer unmounts while an agent question is open, so a seed set during
+// that gap must be applied when it mounts, not only when the prop changes)
+watch(() => props.seed, (seed) => {
+  if (!seed) return
+  applySeed(seed)
+}, { immediate: true })
+
+function applySeed(seed: NonNullable<typeof props.seed>) {
+  // the seed replaces the whole draft: a recalled prompt with no attachments
+  // must not inherit the files of the one recalled before it
+  text.value = seed.text ?? ''
+  attachments.value = (seed.files ?? []).map((f) => ({ ...f, size: f.size ?? dataUrlSize(f.url) }))
+  // `@` mentions are parts, not text: their picker selections must come back
+  // too, or resending would drop the file/agent parts opencode was given
+  picked.value = (seed.picked ?? []).map((p) => ({ ...p }))
+  emit('seedConsumed')
+  nextTick(() => textareaEl()?.focus())
+}
 
 function textareaEl() {
   return inputRef.value?.$el?.querySelector('textarea') as HTMLTextAreaElement | null

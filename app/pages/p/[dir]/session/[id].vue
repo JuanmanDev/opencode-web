@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Capabilities } from '~/composables/useCapabilities'
 import { pickedFromParts } from '~/composables/useMentions'
+import { steerMessageId } from '~/utils/messageId'
 import type {
   AgentInfo,
   MessageInfo,
@@ -800,8 +801,6 @@ function continueRun() {
   dispatch({ ...(lastPayload.value || {} as PromptPayload), text: 'Continue.', parts: undefined })
 }
 
-let localSteerSeq = 0
-
 function dispatch(payload: PromptPayload) {
   // a steer lands mid-run: keep following the live reply instead of pretending
   // a fresh turn started (the stream tells us when the run really ends)
@@ -824,7 +823,7 @@ function dispatch(payload: PromptPayload) {
   // prompts may legitimately read the same).
   let key: string | undefined
   if (steer) {
-    key = `msg_web${Date.now().toString(36)}${(++localSteerSeq).toString(36)}`
+    key = steerMessageId()
     pendingSteers.value.push({ key, text: payload.text, files: payload.files?.length || 0, payload })
   }
   api.prompt(sessionId.value, {
@@ -1539,6 +1538,7 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
       :queue-length="queue.length"
       :commands="allCommands"
       :seed="promptSeed"
+      @seed-consumed="promptSeed = null"
       :busy="busy"
       :directory="directory"
       @send="send"
