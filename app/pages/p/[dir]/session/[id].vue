@@ -608,22 +608,17 @@ useOpencodeEvents(directory, (event) => {
       // admitted, waiting for the running tool call to finish: show it now
       if (props.sessionID === sessionId.value && props.inboxID && props.delivery === 'steer') {
         const inboxID = props.inboxID as string
-        const already = pendingSteers.value.find((p) => p.inboxID === inboxID)
-        // the optimistic row we added on click, not yet linked to an inbox id.
-        // Rows are correlated by `key`, never by text: identical prompts are
-        // legal (`Continue.` twice), and matching on text would attach the
-        // event to the wrong row.
-        const claimed = pendingKey(inboxID)
+        // The inbox id is the message id we chose when sending, so the row is
+        // identified exactly — no send-order guessing.
         // taken back while the POST was still in flight: the row is already
-        // gone, but the claim still belongs to it, so cancel instead of showing
-        if (recalledSteers.delete(claimed)) {
+        // gone, but it is ours, so cancel instead of showing it
+        if (recalledSteers.delete(inboxID)) {
           cancelInboxQuietly(inboxID)
           return
         }
-        const local = pendingSteers.value.find((p) => !p.inboxID && p.key === claimed)
         const patch = { inboxID, text: String(props.text || ''), files: Array.isArray(props.files) ? props.files.length : 0 }
-        if (already) Object.assign(already, patch)
-        else if (local) Object.assign(local, patch)
+        const row = pendingSteers.value.find((p) => p.key === inboxID)
+        if (row) Object.assign(row, patch)
         // no local row (another tab sent it, or we reloaded): the inbox payload
         // is all we know, so reuse it as the send to restore on recall
         else pendingSteers.value.push({ key: inboxID, ...patch, payload: { text: patch.text } })
@@ -758,11 +753,8 @@ function dropDeliveredSteer(inboxID: unknown) {
   pendingSteers.value = pendingSteers.value.filter((p) => p.inboxID !== inboxID)
 }
 /**
- * Optimistic rows still waiting for their `prompt.queued`. opencode admits
- * prompts in the order they were sent, so the queue is claimed first-in
- * first-out (several steers can be in flight at once).
+ * Optimistic rows still waiting for their `prompt.queued`.
  */
-const claimingSteers: string[] = []
 /**
  * Steers the user took back while their admission request was still in flight.
  * The row cannot be cancelled yet (no inbox id), so the intent is remembered
@@ -770,13 +762,6 @@ const claimingSteers: string[] = []
  * would be delivered and its row would reappear.
  */
 const recalledSteers = new Set<string>()
-/** The key the next `prompt.queued` rightfully inherits, or the inbox id itself. */
-function pendingKey(inboxID: string) {
-  if (!claimingSteers.length) return inboxID
-  const attached = pendingSteers.value.find((p) => p.inboxID === inboxID)
-  if (attached) return attached.key
-  return claimingSteers.shift() ?? inboxID
-}
 // last dispatched settings so error-retry keeps the same model/agent/tools
 const lastPayload = ref<PromptPayload | null>(null)
 /** What the prompt box should take back for editing (text plus any attachments). */
@@ -820,12 +805,14 @@ function dispatch(payload: PromptPayload) {
     ...(payload.parts || [])
   ]
   // a steer waits in opencode's inbox before the model sees it: show the row
-  // straight away, then let the inbox events take over with the real id
+  // straight away. The message id is chosen here and echoed back by every
+  // inbox event, so the row and its admission correlate by id instead of by
+  // send order (concurrent steers can be admitted out of order, and two
+  // prompts may legitimately read the same).
   let key: string | undefined
   if (steer) {
-    key = `local-steer-${++localSteerSeq}`
+    key = `msg_web${Date.now().toString(36)}${(++localSteerSeq).toString(36)}`
     pendingSteers.value.push({ key, text: payload.text, files: payload.files?.length || 0, payload })
-    claimingSteers.push(key)
   }
   api.prompt(sessionId.value, {
     parts: parts as never,
@@ -834,13 +821,19 @@ function dispatch(payload: PromptPayload) {
     variant: payload.variant,
     tools: payload.tools,
     // opencode names the mid-run lane "steer"; the idle lane is the default
-    ...(steer ? { delivery: 'steer' as const } : {})
+    ...(steer ? { delivery: 'steer' as const, messageID: key } : {})
   }).catch((e) => {
-    // drop the row by its key: `pendingSteers.value` hands back reactive
-    // proxies, so comparing the raw object would never match
     if (key) {
-      forgetPendingSteer(key)
-      recalledSteers.delete(key)
+      const row = pendingSteers.value.find((p) => p.key === key)
+      // Admitted before the request failed (the event beat the response): the
+      // server owns the steer now, so the row must stay and stay cancelable.
+      // Only a row that was never admitted is a false pending row.
+      if (row?.inboxID) {
+        recalledSteers.delete(key)
+      } else {
+        forgetPendingSteer(key)
+        recalledSteers.delete(key)
+      }
     }
     // a refused steer leaves the run it failed to join untouched
     if (!steer) busy.value = false
@@ -1057,8 +1050,8 @@ async function abort() {
  */
 async function recallSteer(item: PendingSteer) {
   // Not admitted yet: the POST is still in flight, so there is nothing to
-  // cancel. The row goes (the user asked for it), but the key stays claimable
-  // so `prompt.queued` still finds it and cancels on arrival.
+  // cancel. The row goes (the user asked for it), but the id is remembered so
+  // `prompt.queued` can cancel the steer the moment it is admitted.
   if (!item.inboxID) {
     recalledSteers.add(item.key)
     pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
@@ -1082,11 +1075,9 @@ async function recallSteer(item: PendingSteer) {
   promptSeed.value = { text: item.payload.text, files: item.payload.files, ts: Date.now() }
 }
 
-/** Drop a row and stop tracking it as a claimable optimistic send. */
+/** Drop a row: it no longer describes a steer worth showing. */
 function forgetPendingSteer(key: string) {
   pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
-  const queued = claimingSteers.indexOf(key)
-  if (queued >= 0) claimingSteers.splice(queued, 1)
 }
 
 /** Cancel an admitted steer we no longer want, ignoring an already-consumed one. */
