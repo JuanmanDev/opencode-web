@@ -40,9 +40,13 @@ function makeHarness() {
       return 'shown'
     },
     /** A steer landing in the transcript, or `prompt.delivered`/`dequeued`. */
-    delivered(inboxID: unknown) {
-      if (typeof inboxID !== 'string' || !inboxID) return
-      pendingSteers.value = pendingSteers.value.filter((p) => p.inboxID !== inboxID)
+    delivered(messageID: unknown) {
+      if (typeof messageID !== 'string' || !messageID) return
+      // the transcript uses the id the prompt was sent with: an unadmitted row
+      // (no inbox on 1.18/1.19) is delivered by the message landing too
+      pendingSteers.value = pendingSteers.value.filter(
+        (p) => p.key !== messageID && p.inboxID !== messageID
+      )
     },
     /** The POST failed. */
     failed(key: string) {
@@ -105,6 +109,16 @@ describe('pending steers', () => {
     h.queued(b, 'Continue.')
     h.delivered(a)
     expect(h.pendingSteers.value.map((p) => p.inboxID)).toEqual([b])
+  })
+
+  it('clears a row whose message lands even when no inbox event ever came', () => {
+    const h = makeHarness()
+    // 1.18/1.19: no inbox, so `prompt.queued`/`delivered` never arrive. The
+    // user message id is the one we sent with, so the transcript clears it.
+    const key = h.send('legacy steer')
+    expect(h.pendingSteers.value[0]!.inboxID).toBeUndefined()
+    h.delivered(key)
+    expect(h.pendingSteers.value).toHaveLength(0)
   })
 
   it('keeps rows that have no inbox id yet when the transcript arrives', () => {

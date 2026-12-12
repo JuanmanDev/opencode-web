@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Capabilities } from '~/composables/useCapabilities'
+import { pickedFromParts } from '~/composables/useMentions'
 import type {
   AgentInfo,
   MessageInfo,
@@ -683,14 +684,18 @@ useOpencodeEvents(directory, (event) => {
           busy.value = Boolean(
             last && last.info.role === 'assistant' && !last.info.time?.completed && !last.info.error
           )
-          // the inbox events may be what we missed. A row is identified by its
-          // inbox id, which *is* the user message id it lands under: compare
-          // identities, never text (a new "Continue." is indistinguishable from
-          // an old one by its words). Rows not admitted yet keep waiting.
+          // the inbox events may be what we missed. A row is identified by the
+          // message id it was sent with (`key`, echoed as the inbox id), which
+          // *is* the id it lands under: compare identities, never text (a new
+          // "Continue." is indistinguishable from an old one by its words).
+          // Rows whose message is already in the transcript are delivered — on
+          // 1.18/1.19 that is the only delivery signal there is.
           const landed = new Set(
             msgs.filter((m) => m.info.role === 'user').map((m) => m.info.id)
           )
-          pendingSteers.value = pendingSteers.value.filter((p) => !p.inboxID || !landed.has(p.inboxID))
+          pendingSteers.value = pendingSteers.value.filter(
+            (p) => !landed.has(p.key) && (!p.inboxID || !landed.has(p.inboxID))
+          )
           // the idle event itself may have been lost in the gap
           if (!busy.value) drainQueue()
         }).catch(() => {})
@@ -743,18 +748,21 @@ interface PendingSteer {
 }
 const pendingSteers = ref<PendingSteer[]>([])
 /**
- * Drop the pending row whose message has reached the conversation. `inboxID`
- * is the user message id, so the transcript, `prompt.delivered` and
- * `prompt.dequeued` all identify the same row. Undefined (an event without an
- * id) is ignored rather than clearing everything.
+ * Drop the pending row whose message has reached the conversation.
+ *
+ * The id is the message id the prompt was sent with (`key`), which opencode
+ * echoes back as the inbox id on 2.x *and* uses for the user message itself on
+ * every dialect. Matching `key` too is what clears a row on 1.18/1.19, where no
+ * inbox (and so no `prompt.delivered`) exists: the transcript landing is the
+ * delivery. Undefined (an event without an id) is ignored rather than clearing
+ * everything.
  */
-function dropDeliveredSteer(inboxID: unknown) {
-  if (typeof inboxID !== 'string' || !inboxID) return
-  pendingSteers.value = pendingSteers.value.filter((p) => p.inboxID !== inboxID)
+function dropDeliveredSteer(messageID: unknown) {
+  if (typeof messageID !== 'string' || !messageID) return
+  pendingSteers.value = pendingSteers.value.filter(
+    (p) => p.key !== messageID && p.inboxID !== messageID
+  )
 }
-/**
- * Optimistic rows still waiting for their `prompt.queued`.
- */
 /**
  * Steers the user took back while their admission request was still in flight.
  * The row cannot be cancelled yet (no inbox id), so the intent is remembered
@@ -764,8 +772,13 @@ function dropDeliveredSteer(inboxID: unknown) {
 const recalledSteers = new Set<string>()
 // last dispatched settings so error-retry keeps the same model/agent/tools
 const lastPayload = ref<PromptPayload | null>(null)
-/** What the prompt box should take back for editing (text plus any attachments). */
-type PromptSeed = { text: string; ts: number; files?: PromptPayload['files'] }
+/** What the prompt box should take back for editing (text, attachments, mention picks). */
+type PromptSeed = {
+  text: string
+  ts: number
+  files?: PromptPayload['files']
+  picked?: Array<{ kind: 'agent' | 'file' | 'folder'; value: string }>
+}
 const promptSeed = ref<PromptSeed | null>(null)
 
 function retryLast() {
@@ -1041,6 +1054,17 @@ async function abort() {
   }
 }
 
+/** Seed the prompt box with a whole send, so recalling it loses nothing. */
+function seedFromPayload(payload: PromptPayload) {
+  promptSeed.value = {
+    text: payload.text,
+    // a follow-up may be files only; a steer may carry `@` mention parts
+    files: payload.files,
+    picked: pickedFromParts(payload.parts),
+    ts: Date.now()
+  }
+}
+
 /**
  * Take a waiting steer back into the prompt box, or refuse to touch it.
  *
@@ -1055,7 +1079,7 @@ async function recallSteer(item: PendingSteer) {
   if (!item.inboxID) {
     recalledSteers.add(item.key)
     pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
-    promptSeed.value = { text: item.payload.text, files: item.payload.files, ts: Date.now() }
+    seedFromPayload(item.payload)
     return
   }
   try {
@@ -1072,7 +1096,7 @@ async function recallSteer(item: PendingSteer) {
     return
   }
   forgetPendingSteer(item.key)
-  promptSeed.value = { text: item.payload.text, files: item.payload.files, ts: Date.now() }
+  seedFromPayload(item.payload)
 }
 
 /** Drop a row: it no longer describes a steer worth showing. */
@@ -1090,7 +1114,7 @@ function recallFollowUp(index: number) {
   const [item] = queue.value.splice(index, 1)
   if (!item) return
   // the whole send comes back, not just its text: a follow-up may be files only
-  promptSeed.value = { text: item.text, files: item.files, ts: Date.now() }
+  seedFromPayload(item)
 }
 
 // current activity while busy: last running tool, else reasoning/thinking

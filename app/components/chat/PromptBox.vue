@@ -24,7 +24,13 @@ const props = defineProps<{
   queueLength?: number
   commands?: Array<{ name: string; description?: string }>
   /** put text (and its attachments) into the input, e.g. to edit a recalled prompt */
-  seed?: { text: string; ts: number; files?: Array<{ mime: string; filename: string; url: string; size?: number }> } | null
+  seed?: {
+    text: string
+    ts: number
+    files?: Array<{ mime: string; filename: string; url: string; size?: number }>
+    /** `@` mentions to restore next to the text (file/agent picker selections) */
+    picked?: PickedMention[]
+  } | null
 }>()
 
 const emit = defineEmits<{
@@ -400,6 +406,9 @@ watch(() => props.seed, (seed) => {
   if (seed.files?.length) {
     attachments.value = seed.files.map((f) => ({ ...f, size: f.size ?? dataUrlSize(f.url) }))
   }
+  // `@` mentions are parts, not text: their picker selections must come back
+  // too, or resending would drop the file/agent parts opencode was given
+  if (seed.picked?.length) picked.value = seed.picked.map((p) => ({ ...p }))
   nextTick(() => (document.querySelector('textarea') as HTMLTextAreaElement | null)?.focus())
 })
 

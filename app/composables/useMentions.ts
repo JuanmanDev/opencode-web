@@ -122,6 +122,24 @@ export function mentionParts(text: string, picked: PickedMention[], directory: s
   return parts
 }
 
+export function pickedFromParts(parts: Array<Record<string, unknown>> | undefined): PickedMention[] {
+  const picked: PickedMention[] = []
+  for (const part of parts || []) {
+    if (part?.type === 'agent' && typeof part.name === 'string' && part.name) {
+      picked.push({ kind: 'agent', value: part.name })
+      continue
+    }
+    if (part?.type !== 'file') continue
+    const source = part.source as { type?: string; path?: string } | undefined
+    // attachments have no `@` source: only mentions come back as selections
+    if (source?.type !== 'file' || typeof source.path !== 'string') continue
+    const folder = part.mime === 'application/x-directory'
+    const path = source.path.replace(/\/+$/, '')
+    picked.push({ kind: folder ? 'folder' : 'file', value: folder ? `${path}/` : path })
+  }
+  return picked
+}
+
 /** Server-side fuzzy file/folder search for the current `@` query, debounced. */
 export function useMentionSearch(directory: MaybeRefOrGetter<string>) {
   const api = useOpencodeApi(directory)
