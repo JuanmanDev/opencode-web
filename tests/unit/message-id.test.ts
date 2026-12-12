@@ -10,12 +10,12 @@ describe('client-chosen message ids', () => {
   })
 
   it('sorts by creation time, before a later native id', () => {
-    const ui = steerMessageId(1797066817679)
-    const later = `msg_${((((BigInt(1797066818383) << 12n) + 1n) % (1n << 48n))).toString(16).padStart(12, '0')}`
-    expect(ui < later).toBe(true)
-    // and after an earlier one
-    const earlier = steerMessageId(1797066800000)
-    expect(earlier < ui).toBe(true)
+    const base = 1797066817679
+    const ui = steerMessageId(base)
+    const native = (ms: number) =>
+      `msg_${(((BigInt(ms) << 12n) + 1n) % (1n << 48n)).toString(16).padStart(12, '0')}`
+    expect(ui < native(base + 1000)).toBe(true)
+    expect(native(base - 1000) < ui).toBe(true)
   })
 
   it('keeps ids minted in the same millisecond apart', () => {
@@ -24,5 +24,26 @@ describe('client-chosen message ids', () => {
     const c = steerMessageId(1797066817679)
     expect(new Set([a, b, c]).size).toBe(3)
     expect(a < b && b < c).toBe(true)
+  })
+
+  it('never moves backwards when the clock does', () => {
+    const a = steerMessageId(1797066817679)
+    // the clock steps back a millisecond: the id must still sort after `a`
+    const b = steerMessageId(1797066817678)
+    const c = steerMessageId(1797066817000)
+    expect(b > a).toBe(true)
+    expect(c > b).toBe(true)
+    // and forward again once the clock catches up
+    expect(steerMessageId(1797066817680) > c).toBe(true)
+  })
+
+  it('rolls the timestamp over instead of reusing an id after 4095 in one ms', () => {
+    const base = 1797066817679
+    const ids: string[] = []
+    for (let i = 0; i < 4100; i++) ids.push(steerMessageId(base))
+    expect(new Set(ids).size).toBe(ids.length)
+    expect([...ids].sort()).toEqual(ids)
+    // the overflow took the next millisecond rather than wrapping the counter
+    expect(ids[ids.length - 1]!.slice(4, 16) > ids[0]!.slice(4, 16)).toBe(true)
   })
 })

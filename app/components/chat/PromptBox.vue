@@ -332,6 +332,11 @@ function send(delivery?: 'steer' | 'queue') {
 const attachments = ref<Array<{ mime: string; filename: string; url: string; size: number }>>([])
 const fileInput = ref<HTMLInputElement>()
 const MAX_FILE = 10 * 1024 * 1024
+/**
+ * Bumped whenever the draft is replaced from outside (a recalled prompt). A
+ * file read started for the previous draft must not land in the new one.
+ */
+let draftGeneration = 0
 
 function pickFiles() {
   fileInput.value?.click()
@@ -354,7 +359,11 @@ function addFiles(files: Iterable<File>) {
       ? file.name
       : `pasted ${stamp}.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`
     const reader = new FileReader()
+    const generation = draftGeneration
     reader.onload = () => {
+      // the draft was replaced while this read was in flight (a recall clears
+      // attachments): the old file must not reappear in the new prompt
+      if (generation !== draftGeneration) return
       attachments.value.push({ mime: file.type || 'application/octet-stream', filename, url: String(reader.result), size: file.size })
     }
     reader.readAsDataURL(file)
@@ -426,7 +435,9 @@ watch(() => props.seed, (seed) => {
 
 function applySeed(seed: NonNullable<typeof props.seed>) {
   // the seed replaces the whole draft: a recalled prompt with no attachments
-  // must not inherit the files of the one recalled before it
+  // must not inherit the files of the one recalled before it — not even a file
+  // that is still being read (its `onload` would append it to the new draft)
+  draftGeneration++
   text.value = seed.text ?? ''
   attachments.value = (seed.files ?? []).map((f) => ({ ...f, size: f.size ?? dataUrlSize(f.url) }))
   // `@` mentions are parts, not text: their picker selections must come back
