@@ -85,7 +85,9 @@ export function v2Capabilities(dialect?: V2Dialect): Capabilities {
       questions: true,
       permissions: true,
       todos: true,
-      cost: true
+      cost: true,
+      // 2.x admits prompts into a session inbox before the run picks them up
+      inbox: true
     }
   }
   return {
@@ -103,7 +105,9 @@ export function v2Capabilities(dialect?: V2Dialect): Capabilities {
     questions: true,
     permissions: true,
     todos: true,
-    cost: false
+    cost: false,
+    // 1.18/1.19 have no inbox: a prompt is handed straight to the run
+    inbox: false
   }
 }
 

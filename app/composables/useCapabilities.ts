@@ -4,6 +4,10 @@
 export interface Capabilities {
   protocol: 'legacy' | 'v2'
   version?: string
+  /** v2 only: hybrid-era `/api` (1.18/1.19) or opencode 2.x */
+  dialect?: '1.18' | '2'
+  /** the server holds prompts in a session inbox (2.x), so a steer can be taken back */
+  inbox: boolean
   mcp: boolean
   config: boolean
   sessionRename: boolean
@@ -35,7 +39,9 @@ const ALL: Capabilities = {
   questions: true,
   permissions: true,
   todos: true,
-  cost: true
+  cost: true,
+  // unknown until the probe answers: assume an inbox (2.x) is available
+  inbox: true
 }
 
 export function useCapabilities() {

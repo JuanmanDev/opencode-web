@@ -589,7 +589,15 @@ useOpencodeEvents(directory, (event) => {
         // `prompt.delivered`: the user message appearing in the transcript is
         // the delivery. A row is keyed by the message id it will get, so this
         // also covers a `prompt.delivered` we missed.
-        if (props.info.role === 'user') dropDeliveredSteer(props.info.id)
+        if (props.info.role === 'user') {
+          // our own steer: its payload is already bound by id
+          dropDeliveredSteer(props.info.id)
+          // an idle send has a server-chosen id; bind the payload we sent
+          if (!deliveredPayloads.has(props.info.id) && lastIdlePayload.value) {
+            deliveredPayloads.set(props.info.id, { ...lastIdlePayload.value, delivery: undefined })
+            lastIdlePayload.value = null
+          }
+        }
       }
       break
     case 'message.part.updated':
@@ -614,23 +622,69 @@ useOpencodeEvents(directory, (event) => {
         // identified exactly — no send-order guessing.
         // taken back while the POST was still in flight: the row is already
         // gone, but it is ours, so cancel instead of showing it
-        if (recalledSteers.delete(inboxID)) {
-          cancelInboxQuietly(inboxID)
+        if (recalledSteers.has(inboxID)) {
+          const pending = recalledSteers.get(inboxID)!
+          recalledSteers.delete(inboxID)
+          pending.recalling = true
+          cancelInboxQuietly(inboxID).then((cancelled) => {
+            if (cancelled) {
+              // gone upstream: the recall can finish, so the draft comes back
+              deliveredPayloads.delete(pending.key)
+              seedFromPayload(pending.payload)
+            } else {
+              // still deliverable: show the row again so it can be retried
+              pending.recalling = false
+              if (!pendingSteers.value.some((p) => p.key === pending.key)) {
+                pendingSteers.value.push(pending)
+              }
+            }
+          })
           return
         }
-        const patch = { inboxID, text: String(props.text || ''), files: Array.isArray(props.files) ? props.files.length : 0 }
+        const files = Array.isArray(props.files) ? props.files : []
+        const agents = Array.isArray(props.agents) ? props.agents : []
+        const patch = { inboxID, text: String(props.text || ''), files: files.length }
         const row = pendingSteers.value.find((p) => p.key === inboxID)
         if (row) Object.assign(row, patch)
         // no local row (another tab sent it, or we reloaded): the inbox payload
-        // is all we know, so reuse it as the send to restore on recall
-        else pendingSteers.value.push({ key: inboxID, ...patch, payload: { text: patch.text } })
+        // is all we know, so rebuild the send from it — text, attachments and
+        // `@` mention parts — or a recall from here would restore only the text
+        else pendingSteers.value.push({
+          key: inboxID,
+          ...patch,
+          payload: {
+            text: patch.text,
+            files: files
+              .filter((f: Record<string, unknown>) => typeof f?.uri === 'string')
+              .map((f: Record<string, unknown>) => ({
+                mime: String(f.mime || 'application/octet-stream'),
+                filename: String(f.name || 'attachment'),
+                url: String(f.uri)
+              })),
+            parts: agents
+              .filter((a: Record<string, unknown>) => typeof a?.name === 'string')
+              .map((a: Record<string, unknown>) => ({ type: 'agent', name: a.name, source: a.source }))
+          }
+        })
       }
       break
     case 'prompt.delivered':
+      // it is part of the transcript now: the real bubble takes over, and the
+      // send behind it becomes what Retry replays
+      if (props.sessionID === sessionId.value) {
+        if (props.inboxID) recalledSteers.delete(props.inboxID)
+        dropDeliveredSteer(props.inboxID)
+      }
+      break
     case 'prompt.dequeued':
-      // now it is part of the transcript (or was taken back): the real bubble
-      // or nothing takes over
-      if (props.sessionID === sessionId.value) dropDeliveredSteer(props.inboxID)
+      // taken back before delivery: nothing lands, so no row and no retry send
+      if (props.sessionID === sessionId.value) {
+        if (props.inboxID) {
+          recalledSteers.delete(props.inboxID)
+          deliveredPayloads.delete(props.inboxID)
+        }
+        dropDeliveredSteer(props.inboxID, { delivered: false })
+      }
       break
     case 'session.idle':
       if (props.sessionID === sessionId.value) {
@@ -744,6 +798,8 @@ interface PendingSteer {
   inboxID?: string
   text: string
   files: number
+  /** a recall is waiting for the cancellation to be confirmed upstream */
+  recalling?: boolean
   /** the original send, so a recall restores the prompt exactly (attachments and all) */
   payload: PromptPayload
 }
@@ -758,21 +814,34 @@ const pendingSteers = ref<PendingSteer[]>([])
  * delivery. Undefined (an event without an id) is ignored rather than clearing
  * everything.
  */
-function dropDeliveredSteer(messageID: unknown) {
+function dropDeliveredSteer(messageID: unknown, opts: { delivered?: boolean } = {}) {
   if (typeof messageID !== 'string' || !messageID) return
-  pendingSteers.value = pendingSteers.value.filter(
-    (p) => p.key !== messageID && p.inboxID !== messageID
-  )
+  pendingSteers.value = pendingSteers.value.filter((p) => {
+    if (p.key !== messageID && p.inboxID !== messageID) return true
+    // it reached the transcript: Retry must replay this send, not the next one
+    if (opts.delivered !== false) deliveredPayloads.set(p.key, { ...p.payload, delivery: undefined })
+    return false
+  })
 }
 /**
  * Steers the user took back while their admission request was still in flight.
  * The row cannot be cancelled yet (no inbox id), so the intent is remembered
- * and the steer is cancelled the moment opencode admits it — otherwise it
- * would be delivered and its row would reappear.
+ * (with the row, so a failed cancellation can put it back) and the steer is
+ * cancelled the moment opencode admits it — otherwise it would be delivered
+ * and its row would reappear.
  */
-const recalledSteers = new Set<string>()
-// last dispatched settings so error-retry keeps the same model/agent/tools
-const lastPayload = ref<PromptPayload | null>(null)
+const recalledSteers = new Map<string, PendingSteer>()
+/**
+ * The exact send behind each client-chosen steer id. Retry must replay the
+ * prompt the last *delivered* user message came from: a later steer that was
+ * refused or recalled never reaches the transcript, so it must not overwrite
+ * the attachments/settings Retry replays.
+ */
+const deliveredPayloads = new Map<string, PromptPayload>()
+/** Settings of the most recent send, whatever lane: what Continue reuses. */
+const lastSettings = ref<PromptPayload | null>(null)
+/** The last idle send; its server-chosen id is unknown until the message lands. */
+const lastIdlePayload = ref<PromptPayload | null>(null)
 /** What the prompt box should take back for editing (text, attachments, mention picks). */
 type PromptSeed = {
   text: string
@@ -794,11 +863,13 @@ function retryLast() {
     toast.add({ title: 'Nothing to retry', color: 'warning' })
     return
   }
-  dispatch({ ...(lastPayload.value || {} as PromptPayload), text })
+  // the payload that belongs to that message, not merely the last one sent
+  const remembered = lastUser ? deliveredPayloads.get(lastUser.info.id) : undefined
+  dispatch({ ...(remembered || lastIdlePayload.value || {} as PromptPayload), text, delivery: undefined })
 }
 
 function continueRun() {
-  dispatch({ ...(lastPayload.value || {} as PromptPayload), text: 'Continue.', parts: undefined })
+  dispatch({ ...(lastSettings.value || {} as PromptPayload), text: 'Continue.', parts: undefined })
 }
 
 function dispatch(payload: PromptPayload) {
@@ -807,10 +878,10 @@ function dispatch(payload: PromptPayload) {
   const steer = payload.delivery === 'steer'
   if (!steer) busy.value = true
   pinnedToBottom.value = true
-  // Retry replays the last *delivered* prompt with its own model/agent/tools:
-  // a steer is delivered too, so its payload must replace the earlier one or
-  // retry would pair the steer's text with the previous send's attachments.
-  lastPayload.value = { ...payload, delivery: undefined }
+  // Continue reuses the latest settings, whichever lane sent them; Retry uses
+  // the payload bound to the delivered message (see `deliveredPayloads`).
+  lastSettings.value = { ...payload, delivery: undefined }
+  if (!steer) lastIdlePayload.value = { ...payload, delivery: undefined }
   const parts: Array<Record<string, unknown>> = [
     ...(payload.files || []).map((f) => ({ type: 'file', mime: f.mime, filename: f.filename, url: f.url })),
     ...(payload.text ? [{ type: 'text', text: payload.text }] : []),
@@ -824,6 +895,9 @@ function dispatch(payload: PromptPayload) {
   let key: string | undefined
   if (steer) {
     key = steerMessageId()
+    // Retry replays the send that is actually in the transcript: only a row
+    // that reaches delivery (or is adopted from another tab) contributes.
+    deliveredPayloads.set(key, { ...payload, delivery: undefined })
     pendingSteers.value.push({ key, text: payload.text, files: payload.files?.length || 0, payload })
   }
   api.prompt(sessionId.value, {
@@ -843,8 +917,11 @@ function dispatch(payload: PromptPayload) {
       if (row?.inboxID) {
         recalledSteers.delete(key)
       } else {
+        // refused before admission: it never reaches the transcript, so it must
+        // not become the send Retry replays
         forgetPendingSteer(key)
         recalledSteers.delete(key)
+        deliveredPayloads.delete(key)
       }
     }
     // a refused steer leaves the run it failed to join untouched
@@ -1067,20 +1144,36 @@ function seedFromPayload(payload: PromptPayload) {
 /**
  * Take a waiting steer back into the prompt box, or refuse to touch it.
  *
- * The row is only removed once it is really gone upstream: a cancellation that
- * fails leaves the steer deliverable, so clearing the row first would both lie
- * about the run and lose the user's chance to try again.
+ * The draft is only restored once the steer is really gone upstream: a
+ * cancellation that fails leaves it deliverable, so restoring it first would
+ * both lie about the run (the text reappears while the steer can still land)
+ * and lose the chance to try again.
  */
 async function recallSteer(item: PendingSteer) {
-  // Not admitted yet: the POST is still in flight, so there is nothing to
-  // cancel. The row goes (the user asked for it), but the id is remembered so
-  // `prompt.queued` can cancel the steer the moment it is admitted.
-  if (!item.inboxID) {
-    recalledSteers.add(item.key)
-    pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
-    seedFromPayload(item.payload)
+  if (item.recalling) return
+
+  // Nothing to cancel: the server hands prompts straight to the run (1.18/1.19)
+  // and no inbox exists, so a "recall" would promise something it cannot do.
+  if (!caps.value.inbox) {
+    toast.add({
+      title: 'This server cannot take a steer back',
+      description: 'opencode holds steers in a session inbox on 2.x only; here the message is already on its way.',
+      color: 'warning'
+    })
     return
   }
+
+  // Not admitted yet: the POST is still in flight, so the cancellation must
+  // wait for the inbox id. The intent is remembered (with the row) and the
+  // recall finishes when `prompt.queued` arrives — or the row returns if the
+  // cancel does not go through.
+  if (!item.inboxID) {
+    recalledSteers.set(item.key, item)
+    pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
+    return
+  }
+
+  item.recalling = true
   try {
     await api.cancelInbox(sessionId.value, item.inboxID)
   } catch (e) {
@@ -1090,11 +1183,13 @@ async function recallSteer(item: PendingSteer) {
       description: String((e as { data?: { message?: string } })?.data?.message || e),
       color: 'warning'
     })
-    // keep the row: it still describes a steer the server may deliver
+    // keep the row (and the text in it): the steer may still be delivered
+    item.recalling = false
     syncMessages(300)
     return
   }
   forgetPendingSteer(item.key)
+  deliveredPayloads.delete(item.key)
   seedFromPayload(item.payload)
 }
 
@@ -1103,9 +1198,11 @@ function forgetPendingSteer(key: string) {
   pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
 }
 
-/** Cancel an admitted steer we no longer want, ignoring an already-consumed one. */
+/** Cancel an admitted steer we no longer want; resolves to whether it is gone. */
 function cancelInboxQuietly(inboxID: string) {
-  api.cancelInbox(sessionId.value, inboxID).catch(() => syncMessages(300))
+  return api.cancelInbox(sessionId.value, inboxID)
+    .then(() => true)
+    .catch(() => { syncMessages(300); return false })
 }
 
 /** Move a queued follow-up back into the prompt box to edit and resend it. */
@@ -1460,6 +1557,7 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
                 <div v-if="item.files" class="text-[10px] text-dimmed">{{ item.files }} attachment{{ item.files > 1 ? 's' : '' }}</div>
               </div>
               <UButton
+                v-if="caps.inbox"
                 icon="i-lucide-undo-2"
                 size="xs"
                 color="neutral"
@@ -1469,6 +1567,12 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
                 title="Move back to the input box to edit it"
                 @click="recallSteer(item)"
               />
+              <UTooltip
+                v-else
+                text="This server has no session inbox: the steer cannot be taken back"
+              >
+                <UIcon name="i-lucide-lock" class="size-3.5 text-dimmed shrink-0 mt-0.5" />
+              </UTooltip>
             </div>
           </div>
           </CollapseTransition>

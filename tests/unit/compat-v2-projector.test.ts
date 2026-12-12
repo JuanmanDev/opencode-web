@@ -574,6 +574,9 @@ describe('projector: session inbox', () => {
       type: 'user',
       text: 'ask me'
     })
+    // no attachments or mentions in this prompt: both stay absent, not empty
+    expect(enqueued?.properties.files).toBeUndefined()
+    expect(enqueued?.properties.agents).toBeUndefined()
     const delivered = all.find((e) => e.type === 'prompt.delivered')
     expect(delivered?.properties).toEqual({ sessionID: SID, inboxID: 'msg_13c869070001rAaj5F74axiFYb' })
     // enqueued first, delivered later: the pending row is removed only on delivery

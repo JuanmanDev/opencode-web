@@ -618,7 +618,10 @@ export function createProjector(opts: ProjectorOptions = {}): Projector {
             delivery: item.delivery === 'queue' ? 'queue' : 'steer',
             type: item.type ?? 'user',
             text: typeof payload.text === 'string' ? payload.text : '',
-            files: Array.isArray(payload.files) ? payload.files : undefined
+            files: Array.isArray(payload.files) ? payload.files : undefined,
+            // `@` mentions: another tab's steer has no local payload to recall
+            // from, so its file/agent parts must travel with the event
+            agents: Array.isArray(payload.agents) ? payload.agents : undefined
           },
           directory: dir
         })

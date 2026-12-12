@@ -9,12 +9,16 @@ interface PendingSteer {
   inboxID?: string
   text: string
   files: number
+  recalling?: boolean
   payload: { text: string; files?: Array<{ mime: string; filename: string; url: string }> }
 }
 
-function makeHarness() {
+function makeHarness(opts: { inbox?: boolean } = {}) {
   const pendingSteers = ref<PendingSteer[]>([])
-  const recalledSteers = new Set<string>()
+  const recalledSteers = new Map<string, PendingSteer>()
+  /** the send behind each client-chosen id, bound when the message is delivered */
+  const deliveredPayloads = new Map<string, PendingSteer['payload']>()
+  const inbox = opts.inbox ?? true
   let seq = 0
 
   function forget(key: string) {
@@ -24,6 +28,10 @@ function makeHarness() {
   return {
     pendingSteers,
     recalledSteers,
+    inbox,
+    payloadFor(key: string) {
+      return deliveredPayloads.get(key)
+    },
     /** Send a steer; returns the client-chosen message id. */
     send(text: string, files?: PendingSteer['payload']['files']) {
       const key = `msg_web${(++seq).toString(36)}`
@@ -32,38 +40,70 @@ function makeHarness() {
     },
     /** `prompt.queued`: the server echoes the id we sent. */
     queued(inboxID: string, text: string) {
-      if (recalledSteers.delete(inboxID)) return 'cancelled'
+      const pending = recalledSteers.get(inboxID)
+      if (pending) {
+        recalledSteers.delete(inboxID)
+        return inbox ? 'cancelled' : 'kept'
+      }
       const patch = { inboxID, text, files: 0 }
       const row = pendingSteers.value.find((p) => p.key === inboxID)
       if (row) Object.assign(row, patch)
       else pendingSteers.value.push({ key: inboxID, ...patch, payload: { text } })
       return 'shown'
     },
-    /** A steer landing in the transcript, or `prompt.delivered`/`dequeued`. */
+    /** A steer landing in the transcript, or `prompt.delivered`. */
     delivered(messageID: unknown) {
       if (typeof messageID !== 'string' || !messageID) return
       // the transcript uses the id the prompt was sent with: an unadmitted row
       // (no inbox on 1.18/1.19) is delivered by the message landing too
-      pendingSteers.value = pendingSteers.value.filter(
-        (p) => p.key !== messageID && p.inboxID !== messageID
-      )
+      pendingSteers.value = pendingSteers.value.filter((p) => {
+        if (p.key !== messageID && p.inboxID !== messageID) return true
+        deliveredPayloads.set(p.key, p.payload)
+        return false
+      })
+    },
+    /** an inbox event with no local row (another tab sent it, or a reload) */
+    admitted(inboxID: string, text: string, files: Array<Record<string, unknown>> = [], agents: Array<Record<string, unknown>> = []) {
+      const patch = { inboxID, text, files: files.length }
+      pendingSteers.value.push({
+        key: inboxID,
+        ...patch,
+        payload: {
+          text,
+          files: files
+            .filter((f) => typeof f.uri === 'string')
+            .map((f) => ({ mime: String(f.mime), filename: String(f.name), url: String(f.uri) })),
+          parts: agents
+            .filter((a) => typeof a.name === 'string')
+            .map((a) => ({ type: 'agent', name: a.name, source: a.source }))
+        }
+      })
+      return inboxID
+    },
+    /** Recall a row built from an inbox event (no local send behind it). */
+    recallAdmitted(key: string) {
+      const row = pendingSteers.value.find((p) => p.key === key)!
+      forget(key)
+      return { seeded: row.payload, rowKept: false }
     },
     /** The POST failed. */
     failed(key: string) {
       const row = pendingSteers.value.find((p) => p.key === key)
       if (row?.inboxID) recalledSteers.delete(key)
-      else { forget(key); recalledSteers.delete(key) }
+      else { forget(key); recalledSteers.delete(key); deliveredPayloads.delete(key) }
     },
     async recall(key: string, cancelFails = false) {
+      if (!inbox) return { seeded: null, rowKept: true, refused: true }
       const row = pendingSteers.value.find((p) => p.key === key)!
       if (!row.inboxID) {
-        recalledSteers.add(key)
+        recalledSteers.set(key, row)
         forget(key)
-        return { seeded: row.payload, rowKept: false }
+        return { seeded: null, rowKept: false, refused: false }
       }
-      if (cancelFails) return { seeded: null, rowKept: pendingSteers.value.some((p) => p.key === key) }
+      if (cancelFails) return { seeded: null, rowKept: pendingSteers.value.some((p) => p.key === key), refused: false }
       forget(key)
-      return { seeded: row.payload, rowKept: false }
+      deliveredPayloads.delete(key)
+      return { seeded: row.payload, rowKept: false, refused: false }
     }
   }
 }
@@ -193,5 +233,61 @@ describe('recalling a pending steer', () => {
     // the late admission is cancelled, not shown
     expect(h.queued(key, 'recalled before admission')).toBe('cancelled')
     expect(h.pendingSteers.value).toHaveLength(0)
+  })
+})
+
+describe('retry payload', () => {
+  it('replays the payload of the delivered message, not the last one sent', () => {
+    // A (delivered, image A), then B (delivered, image B), then C (refused).
+    // Retry on B must send B's attachment, never C's or A's.
+    const h = makeHarness()
+    const imageA = [{ mime: 'image/png', filename: 'a.png', url: 'data:image/png;base64,AA==' }]
+    const imageB = [{ mime: 'image/png', filename: 'b.png', url: 'data:image/png;base64,BB==' }]
+    const imageC = [{ mime: 'image/png', filename: 'c.png', url: 'data:image/png;base64,CC==' }]
+    const a = h.send('A', imageA)
+    h.queued(a, 'A'); h.delivered(a)
+    const b = h.send('B', imageB)
+    h.queued(b, 'B'); h.delivered(b)
+    const c = h.send('C', imageC)
+    h.failed(c)
+    expect(h.payloadFor(b)?.files).toEqual(imageB)
+    expect(h.payloadFor(a)?.files).toEqual(imageA)
+    // a refused send leaves no payload behind
+    expect(h.payloadFor(c)).toBeUndefined()
+  })
+
+  it('drops the payload of a steer that was taken back', async () => {
+    const h = makeHarness()
+    const key = h.send('take me back')
+    h.queued(key, 'take me back')
+    await h.recall(key)
+    expect(h.payloadFor(key)).toBeUndefined()
+  })
+})
+
+describe('recall without a session inbox', () => {
+  it('refuses to recall when the server cannot cancel a steer', async () => {
+    const h = makeHarness({ inbox: false })
+    const key = h.send('no inbox here')
+    const out = await h.recall(key)
+    expect(out.refused).toBe(true)
+    // the row stays: nothing was cancelled upstream, so hiding it would lie
+    expect(h.pendingSteers.value).toHaveLength(1)
+  })
+})
+
+describe('steers admitted from another tab', () => {
+  it('rebuilds the send from the inbox payload, attachments and mentions included', () => {
+    // no local row exists: the only source is what `prompt.queued` carried, so
+    // the recall must restore those fields rather than just the text
+    const h = makeHarness()
+    const file = { mime: 'image/png', name: 'shot.png', uri: 'data:image/png;base64,AA==' }
+    const agent = { name: 'general', source: { value: '@general', start: 4, end: 12 } }
+    const key = h.admitted('msg_othertab', 'look @general', [file], [agent])
+    expect(h.payloadFor(key)).toBeUndefined()
+    // payload comes from the pending row, since no send happened here
+    const out = h.recallAdmitted(key)
+    expect(out.seeded?.files).toEqual([{ mime: 'image/png', filename: 'shot.png', url: 'data:image/png;base64,AA==' }])
+    expect(out.seeded?.parts).toEqual([{ type: 'agent', name: 'general', source: agent.source }])
   })
 })
