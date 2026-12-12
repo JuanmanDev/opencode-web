@@ -39,11 +39,20 @@ function makeHarness(opts: { inbox?: boolean } = {}) {
       return key
     },
     /** `prompt.queued`: the server echoes the id we sent. */
-    queued(inboxID: string, text: string) {
+    queued(inboxID: string, text: string, cancelFails = false) {
       const pending = recalledSteers.get(inboxID)
       if (pending) {
         recalledSteers.delete(inboxID)
-        return inbox ? 'cancelled' : 'kept'
+        // the admission is here: the restored row must carry the inbox id, so a
+        // second recall cancels instead of waiting for another event
+        pending.inboxID = inboxID
+        // no inbox to cancel against, or the cancel request failed: the steer is
+        // still deliverable, so the row comes back (now cancelable)
+        if (!inbox || cancelFails) {
+          pendingSteers.value.push(pending)
+          return 'kept'
+        }
+        return 'cancelled'
       }
       const patch = { inboxID, text, files: 0 }
       const row = pendingSteers.value.find((p) => p.key === inboxID)
@@ -85,6 +94,10 @@ function makeHarness(opts: { inbox?: boolean } = {}) {
       const row = pendingSteers.value.find((p) => p.key === key)!
       forget(key)
       return { seeded: row.payload, rowKept: false }
+    },
+    /** the row a raced recall put back after a failed cancellation */
+    queuedRestored(key: string) {
+      return pendingSteers.value.find((p) => p.key === key)
     },
     /** The POST failed. */
     failed(key: string) {
@@ -232,6 +245,25 @@ describe('recalling a pending steer', () => {
     expect(h.recalledSteers.has(key)).toBe(true)
     // the late admission is cancelled, not shown
     expect(h.queued(key, 'recalled before admission')).toBe('cancelled')
+    expect(h.pendingSteers.value).toHaveLength(0)
+  })
+
+  it('gives a restored row its inbox id, so a failed cancel can be retried', async () => {
+    const h = makeHarness()
+    const key = h.send('cancel me')
+    // recalled before admission: no inbox id yet
+    await h.recall(key)
+    expect(h.pendingSteers.value).toHaveLength(0)
+    // admission lands, but the cancellation fails: the row must come back with
+    // the inbox id already filled in
+    expect(h.queued(key, 'cancel me', true)).toBe('kept')
+    const restored = h.queuedRestored(key)
+    expect(restored?.inboxID).toBe(key)
+    // a second recall now sends another cancellation instead of waiting
+    const retry = await h.recall(key, true)
+    expect(retry.rowKept).toBe(true)
+    const retryOk = await h.recall(key)
+    expect(retryOk.rowKept).toBe(false)
     expect(h.pendingSteers.value).toHaveLength(0)
   })
 })

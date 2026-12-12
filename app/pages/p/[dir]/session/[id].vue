@@ -2,6 +2,7 @@
 import type { Capabilities } from '~/composables/useCapabilities'
 import { pickedFromParts } from '~/composables/useMentions'
 import { steerMessageId } from '~/utils/messageId'
+import { steerFromInbox } from '~/utils/steerPayload'
 import type {
   AgentInfo,
   MessageInfo,
@@ -625,6 +626,9 @@ useOpencodeEvents(directory, (event) => {
         if (recalledSteers.has(inboxID)) {
           const pending = recalledSteers.get(inboxID)!
           recalledSteers.delete(inboxID)
+          // the admission is here: the row now has a real inbox id, so a failed
+          // cancellation restores a row that can be cancelled again
+          pending.inboxID = inboxID
           pending.recalling = true
           cancelInboxQuietly(inboxID).then((cancelled) => {
             if (cancelled) {
@@ -643,29 +647,28 @@ useOpencodeEvents(directory, (event) => {
         }
         const files = Array.isArray(props.files) ? props.files : []
         const agents = Array.isArray(props.agents) ? props.agents : []
-        const patch = { inboxID, text: String(props.text || ''), files: files.length }
         const row = pendingSteers.value.find((p) => p.key === inboxID)
-        if (row) Object.assign(row, patch)
         // no local row (another tab sent it, or we reloaded): the inbox payload
-        // is all we know, so rebuild the send from it — text, attachments and
-        // `@` mention parts — or a recall from here would restore only the text
-        else pendingSteers.value.push({
-          key: inboxID,
-          ...patch,
-          payload: {
-            text: patch.text,
-            files: files
-              .filter((f: Record<string, unknown>) => typeof f?.uri === 'string')
-              .map((f: Record<string, unknown>) => ({
-                mime: String(f.mime || 'application/octet-stream'),
-                filename: String(f.name || 'attachment'),
-                url: String(f.uri)
-              })),
-            parts: agents
-              .filter((a: Record<string, unknown>) => typeof a?.name === 'string')
-              .map((a: Record<string, unknown>) => ({ type: 'agent', name: a.name, source: a.source }))
-          }
-        })
+        // is all we know, so rebuild the send from it — the `@path` files come
+        // back as mention picks, inline files as attachments, and agents as
+        // agent mentions — or a recall from here would restore only the text
+        const rebuilt = row ? undefined : steerFromInbox({ text: props.text, files, agents }, directory.value)
+        // count actual attachments: an `@path` mention is a file in the inbox
+        // payload too, but it is not an attachment the row should advertise
+        const attachments = rebuilt ? rebuilt.files.length : files.length
+        const patch = { inboxID, text: String(props.text || ''), files: attachments }
+        if (row) Object.assign(row, patch)
+        else {
+          pendingSteers.value.push({
+            key: inboxID,
+            ...patch,
+            payload: {
+              text: rebuilt!.text,
+              files: rebuilt!.files.length ? rebuilt!.files : undefined,
+              parts: rebuilt!.parts.length ? rebuilt!.parts : undefined
+            }
+          })
+        }
       }
       break
     case 'prompt.delivered':
