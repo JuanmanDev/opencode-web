@@ -613,11 +613,20 @@ useOpencodeEvents(directory, (event) => {
         // Rows are correlated by `key`, never by text: identical prompts are
         // legal (`Continue.` twice), and matching on text would attach the
         // event to the wrong row.
-        const local = pendingSteers.value.find((p) => !p.inboxID && p.key === pendingKey(inboxID))
+        const claimed = pendingKey(inboxID)
+        // taken back while the POST was still in flight: the row is already
+        // gone, but the claim still belongs to it, so cancel instead of showing
+        if (recalledSteers.delete(claimed)) {
+          cancelInboxQuietly(inboxID)
+          return
+        }
+        const local = pendingSteers.value.find((p) => !p.inboxID && p.key === claimed)
         const patch = { inboxID, text: String(props.text || ''), files: Array.isArray(props.files) ? props.files.length : 0 }
         if (already) Object.assign(already, patch)
         else if (local) Object.assign(local, patch)
-        else pendingSteers.value.push({ key: inboxID, ...patch })
+        // no local row (another tab sent it, or we reloaded): the inbox payload
+        // is all we know, so reuse it as the send to restore on recall
+        else pendingSteers.value.push({ key: inboxID, ...patch, payload: { text: patch.text } })
       }
       break
     case 'prompt.delivered':
@@ -734,6 +743,8 @@ interface PendingSteer {
   inboxID?: string
   text: string
   files: number
+  /** the original send, so a recall restores the prompt exactly (attachments and all) */
+  payload: PromptPayload
 }
 const pendingSteers = ref<PendingSteer[]>([])
 /**
@@ -752,6 +763,13 @@ function dropDeliveredSteer(inboxID: unknown) {
  * first-out (several steers can be in flight at once).
  */
 const claimingSteers: string[] = []
+/**
+ * Steers the user took back while their admission request was still in flight.
+ * The row cannot be cancelled yet (no inbox id), so the intent is remembered
+ * and the steer is cancelled the moment opencode admits it — otherwise it
+ * would be delivered and its row would reappear.
+ */
+const recalledSteers = new Set<string>()
 /** The key the next `prompt.queued` rightfully inherits, or the inbox id itself. */
 function pendingKey(inboxID: string) {
   if (!claimingSteers.length) return inboxID
@@ -761,7 +779,9 @@ function pendingKey(inboxID: string) {
 }
 // last dispatched settings so error-retry keeps the same model/agent/tools
 const lastPayload = ref<PromptPayload | null>(null)
-const promptSeed = ref<{ text: string; ts: number } | null>(null)
+/** What the prompt box should take back for editing (text plus any attachments). */
+type PromptSeed = { text: string; ts: number; files?: PromptPayload['files'] }
+const promptSeed = ref<PromptSeed | null>(null)
 
 function retryLast() {
   const lastUser = [...messages.value].reverse().find((m) => m.info.role === 'user')
@@ -804,7 +824,7 @@ function dispatch(payload: PromptPayload) {
   let key: string | undefined
   if (steer) {
     key = `local-steer-${++localSteerSeq}`
-    pendingSteers.value.push({ key, text: payload.text, files: payload.files?.length || 0 })
+    pendingSteers.value.push({ key, text: payload.text, files: payload.files?.length || 0, payload })
     claimingSteers.push(key)
   }
   api.prompt(sessionId.value, {
@@ -819,10 +839,8 @@ function dispatch(payload: PromptPayload) {
     // drop the row by its key: `pendingSteers.value` hands back reactive
     // proxies, so comparing the raw object would never match
     if (key) {
-      const failed = key
-      pendingSteers.value = pendingSteers.value.filter((p) => p.key !== failed)
-      const queued = claimingSteers.indexOf(failed)
-      if (queued >= 0) claimingSteers.splice(queued, 1)
+      forgetPendingSteer(key)
+      recalledSteers.delete(key)
     }
     // a refused steer leaves the run it failed to join untouched
     if (!steer) busy.value = false
@@ -1031,19 +1049,22 @@ async function abort() {
 }
 
 /**
- * Drop a steer that has not been admitted yet. Once opencode owns it (the row
-/**
- * Take a waiting steer back: cancel it in opencode's inbox when the server
- * already owns it, drop the row either way, and put the text back in the prompt
- * box so it can be edited and sent again.
+ * Take a waiting steer back into the prompt box, or refuse to touch it.
+ *
+ * The row is only removed once it is really gone upstream: a cancellation that
+ * fails leaves the steer deliverable, so clearing the row first would both lie
+ * about the run and lose the user's chance to try again.
  */
 async function recallSteer(item: PendingSteer) {
-  pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
-  const queued = claimingSteers.indexOf(item.key)
-  if (queued >= 0) claimingSteers.splice(queued, 1)
-  promptSeed.value = { text: item.text, ts: Date.now() }
-  // still ours to cancel: opencode has not admitted it yet
-  if (!item.inboxID) return
+  // Not admitted yet: the POST is still in flight, so there is nothing to
+  // cancel. The row goes (the user asked for it), but the key stays claimable
+  // so `prompt.queued` still finds it and cancels on arrival.
+  if (!item.inboxID) {
+    recalledSteers.add(item.key)
+    pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
+    promptSeed.value = { text: item.payload.text, files: item.payload.files, ts: Date.now() }
+    return
+  }
   try {
     await api.cancelInbox(sessionId.value, item.inboxID)
   } catch (e) {
@@ -1053,15 +1074,32 @@ async function recallSteer(item: PendingSteer) {
       description: String((e as { data?: { message?: string } })?.data?.message || e),
       color: 'warning'
     })
+    // keep the row: it still describes a steer the server may deliver
     syncMessages(300)
+    return
   }
+  forgetPendingSteer(item.key)
+  promptSeed.value = { text: item.payload.text, files: item.payload.files, ts: Date.now() }
+}
+
+/** Drop a row and stop tracking it as a claimable optimistic send. */
+function forgetPendingSteer(key: string) {
+  pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
+  const queued = claimingSteers.indexOf(key)
+  if (queued >= 0) claimingSteers.splice(queued, 1)
+}
+
+/** Cancel an admitted steer we no longer want, ignoring an already-consumed one. */
+function cancelInboxQuietly(inboxID: string) {
+  api.cancelInbox(sessionId.value, inboxID).catch(() => syncMessages(300))
 }
 
 /** Move a queued follow-up back into the prompt box to edit and resend it. */
 function recallFollowUp(index: number) {
   const [item] = queue.value.splice(index, 1)
   if (!item) return
-  promptSeed.value = { text: item.text, ts: Date.now() }
+  // the whole send comes back, not just its text: a follow-up may be files only
+  promptSeed.value = { text: item.text, files: item.files, ts: Date.now() }
 }
 
 // current activity while busy: last running tool, else reasoning/thinking

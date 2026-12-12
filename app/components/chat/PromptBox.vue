@@ -23,8 +23,8 @@ const props = defineProps<{
   mcpLoading?: boolean
   queueLength?: number
   commands?: Array<{ name: string; description?: string }>
-  /** put text into the input (edit-and-resend) */
-  seed?: { text: string; ts: number } | null
+  /** put text (and its attachments) into the input, e.g. to edit a recalled prompt */
+  seed?: { text: string; ts: number; files?: Array<{ mime: string; filename: string; url: string; size?: number }> } | null
 }>()
 
 const emit = defineEmits<{
@@ -393,11 +393,23 @@ function pickCommand(name: string) {
 }
 
 watch(() => props.seed, (seed) => {
-  if (seed?.text) {
-    text.value = seed.text
-    nextTick(() => (document.querySelector('textarea') as HTMLTextAreaElement | null)?.focus())
+  if (!seed) return
+  if (seed.text) text.value = seed.text
+  // a recalled prompt brings its attachments along: a follow-up made only of
+  // files has no text at all, and dropping its files would lose the message
+  if (seed.files?.length) {
+    attachments.value = seed.files.map((f) => ({ ...f, size: f.size ?? dataUrlSize(f.url) }))
   }
+  nextTick(() => (document.querySelector('textarea') as HTMLTextAreaElement | null)?.focus())
 })
+
+/** Byte length of a data URL payload, for the "x KB" hint on a restored file. */
+function dataUrlSize(url: string) {
+  const comma = url.indexOf(',')
+  if (comma < 0) return 0
+  const payload = url.slice(comma + 1)
+  return url.slice(0, comma).includes(';base64') ? Math.floor(payload.length * 0.75) : payload.length
+}
 
 // ---- `@` mentions: files, folders and agents (like opencode's TUI) ----
 const inputRef = ref<{ $el?: HTMLElement } | null>(null)

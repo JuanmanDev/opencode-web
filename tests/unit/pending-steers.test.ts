@@ -4,7 +4,7 @@ import { ref } from 'vue'
 // The session page's pending-steer bookkeeping, reduced to its data flow: rows
 // are identified by `key`, admitted prompts carry their inbox id, and delivery
 // is recognised by the user message id (= the inbox id).
-interface PendingSteer { key: string; inboxID?: string; text: string; files: number }
+interface PendingSteer { key: string; inboxID?: string; text: string; files: number; payload: { text: string; files?: Array<{ mime: string; filename: string; url: string }> } }
 
 function makeHarness() {
   const pendingSteers = ref<PendingSteer[]>([])
@@ -22,34 +22,52 @@ function makeHarness() {
     pendingSteers.value = pendingSteers.value.filter((p) => p.inboxID !== inboxID)
   }
 
+  const recalledSteers = new Set<string>()
+
+  function forget(key: string) {
+    pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
+    const queued = claimingSteers.indexOf(key)
+    if (queued >= 0) claimingSteers.splice(queued, 1)
+  }
+
   return {
     pendingSteers,
     claimingSteers,
     send(text: string) {
       const key = `local-steer-${pendingSteers.value.length + 1}-${Math.random()}`
-      pendingSteers.value.push({ key, text, files: 0 })
+      pendingSteers.value.push({ key, text, files: 0, payload: { text } })
       claimingSteers.push(key)
       return key
     },
     queued(inboxID: string, text: string) {
       const already = pendingSteers.value.find((p) => p.inboxID === inboxID)
-      const local = pendingSteers.value.find((p) => !p.inboxID && p.key === pendingKey(inboxID))
+      const claimed = pendingKey(inboxID)
+      // recalled while the POST was in flight: cancel instead of showing it
+      if (recalledSteers.delete(claimed)) return 'cancelled'
+      const local = pendingSteers.value.find((p) => !p.inboxID && p.key === claimed)
       const patch = { inboxID, text, files: 0 }
       if (already) Object.assign(already, patch)
       else if (local) Object.assign(local, patch)
-      else pendingSteers.value.push({ key: inboxID, ...patch })
+      else pendingSteers.value.push({ key: inboxID, ...patch, payload: { text } })
     },
     delivered: dropDeliveredSteer,
     failed(key: string) {
-      pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
-      const queued = claimingSteers.indexOf(key)
-      if (queued >= 0) claimingSteers.splice(queued, 1)
+      forget(key)
+      recalledSteers.delete(key)
     },
-    recall(key: string) {
-      pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
-      const queued = claimingSteers.indexOf(key)
-      if (queued >= 0) claimingSteers.splice(queued, 1)
-    }
+    /** Admitted recall: the row only goes once the cancel succeeded. */
+    async recall(key: string, cancelFails = false) {
+      const row = pendingSteers.value.find((p) => p.key === key)!
+      if (!row.inboxID) {
+        recalledSteers.add(key)
+        pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
+        return
+      }
+      if (cancelFails) return { seeded: false, rowKept: pendingSteers.value.some((p) => p.key === key) }
+      forget(key)
+      return { seeded: true, payload: row.payload, rowKept: pendingSteers.value.some((p) => p.key === key) }
+    },
+    recalledSteers
   }
 }
 
@@ -115,5 +133,49 @@ describe('pending steers', () => {
     h.queued('msg_1', 'only one')
     h.queued('msg_1', 'only one')
     expect(h.pendingSteers.value).toHaveLength(1)
+  })
+})
+
+describe('recalling a pending steer', () => {
+  it('keeps the row when the cancellation fails, so it can be retried', async () => {
+    const h = makeHarness()
+    h.send('take me back')
+    h.queued('msg_1', 'take me back')
+    const out = await h.recall(h.pendingSteers.value[0]!.key, true) as { rowKept: boolean }
+    // the steer is still deliverable upstream: pretending otherwise would lose it
+    expect(out.rowKept).toBe(true)
+    expect(h.pendingSteers.value).toHaveLength(1)
+  })
+
+  it('drops the row only after the cancellation succeeded', async () => {
+    const h = makeHarness()
+    h.send('take me back')
+    h.queued('msg_1', 'take me back')
+    const out = await h.recall(h.pendingSteers.value[0]!.key) as { rowKept: boolean }
+    expect(out.rowKept).toBe(false)
+    expect(h.pendingSteers.value).toHaveLength(0)
+  })
+
+  it('restores the original send, attachments included', async () => {
+    const h = makeHarness()
+    const files = [{ mime: 'image/png', filename: 'shot.png', url: 'data:image/png;base64,iVBORw0KGgo=' }]
+    const key = h.pendingSteers.value.length
+    h.pendingSteers.value.push({ key: 'local-x', text: '', files: 1, payload: { text: '', files } })
+    h.claimingSteers.push('local-x')
+    h.queued('msg_1', '')
+    const out = await h.recall(h.pendingSteers.value[0]!.key) as { payload: { text: string; files?: unknown[] } }
+    // an attachment-only steer must come back with its file, not as an empty input
+    expect(out.payload.files).toEqual(files)
+  })
+
+  it('remembers a recall that raced the admission and cancels on arrival', async () => {
+    const h = makeHarness()
+    const key = h.send('recalled before admission')
+    await h.recall(key)
+    expect(h.pendingSteers.value).toHaveLength(0)
+    expect(h.recalledSteers.has(key)).toBe(true)
+    // the row must not reappear when the late admission event lands
+    h.queued('msg_late', 'recalled before admission')
+    expect(h.pendingSteers.value).toHaveLength(0)
   })
 })
