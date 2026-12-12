@@ -111,6 +111,8 @@ export function useOpencodeApi(directory?: MaybeRefOrGetter<string | undefined>)
       agent?: string
       variant?: string
       tools?: Record<string, boolean>
+      /** `steer`: inject when the running tool call finishes; `queue`: after the agent is idle */
+      delivery?: 'steer' | 'queue'
     }) =>
       ocFetch(`${BASE}/session/${id}/message`, {
         method: 'POST',

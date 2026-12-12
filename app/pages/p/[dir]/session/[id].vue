@@ -671,6 +671,13 @@ type PromptPayload = {
   files?: Array<{ mime: string; filename: string; url: string }>
   /** @ mentions (file / agent parts), sent after the text like opencode does */
   parts?: Array<Record<string, unknown>>
+  /**
+   * How the message reaches a running agent (pi's steer / follow-up split):
+   * - `steer`: admitted now, delivered as soon as the tool call in flight ends,
+   *   so it redirects the run instead of waiting for it.
+   * - `queue` (default): held by the web UI and sent once the agent is idle.
+   */
+  delivery?: 'steer' | 'queue'
 }
 
 // prompts sent while the agent is busy wait in a queue and fire on idle
@@ -699,9 +706,11 @@ function continueRun() {
 }
 
 function dispatch(payload: PromptPayload) {
-  busy.value = true
+  // a steer lands mid-run: keep following the live reply instead of pretending
+  // a fresh turn started (the stream tells us when the run really ends)
+  if (payload.delivery !== 'steer') busy.value = true
   pinnedToBottom.value = true
-  lastPayload.value = payload
+  if (payload.delivery !== 'steer') lastPayload.value = payload
   const parts: Array<Record<string, unknown>> = [
     ...(payload.files || []).map((f) => ({ type: 'file', mime: f.mime, filename: f.filename, url: f.url })),
     ...(payload.text ? [{ type: 'text', text: payload.text }] : []),
@@ -712,7 +721,9 @@ function dispatch(payload: PromptPayload) {
     model: payload.model,
     agent: payload.agent,
     variant: payload.variant,
-    tools: payload.tools
+    tools: payload.tools,
+    // opencode names the mid-run lane "steer"; the idle lane is the default
+    ...(payload.delivery === 'steer' ? { delivery: 'steer' as const } : {})
   }).catch((e) => {
     busy.value = false
     toast.add({ title: 'Prompt failed', description: String(e?.data?.message || e), color: 'error' })
@@ -876,10 +887,16 @@ function send(payload: PromptPayload) {
     return
   }
   if (busy.value) {
+    // steer injects into the run in flight; everything else keeps waiting here
+    if (payload.delivery === 'steer') {
+      dispatch({ ...payload, delivery: 'steer' })
+      return
+    }
     queue.value.push(payload)
     return
   }
-  dispatch(payload)
+  // nothing is running: a steer is just a normal prompt
+  dispatch({ ...payload, delivery: undefined })
 }
 
 // `busy` also drops between the steps of one run (an assistant message
@@ -1240,7 +1257,7 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
           </div>
           <ChatWorking v-if="busy" :activity="activity" :since="workingSince" />
 
-          <!-- queued prompts -->
+          <!-- queued follow-ups (steers never wait here: the server holds them) -->
           <CollapseTransition>
           <div v-if="queue.length" class="px-3 sm:px-4 py-1 space-y-1">
             <div
@@ -1256,7 +1273,7 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
                 color="neutral"
                 variant="ghost"
                 class="relative oc-tap-zone"
-                aria-label="Remove queued prompt"
+                aria-label="Remove queued follow-up"
                 @click="queue.splice(i, 1)"
               />
             </div>

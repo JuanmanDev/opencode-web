@@ -37,6 +37,8 @@ const emit = defineEmits<{
     files?: Array<{ mime: string; filename: string; url: string }>
     /** `@` mentions: file/agent parts sent after the text, like opencode does */
     parts?: Array<Record<string, unknown>>
+    /** `steer` injects into the run in flight; `queue` waits for the agent to finish */
+    delivery?: 'steer' | 'queue'
   }]
   abort: []
   refreshProviders: []
@@ -267,7 +269,7 @@ watch([disabledServers, disabledTools], () => {
   if (!same) activeGroup.value = ''
 }, { deep: true })
 
-function send() {
+function send(delivery?: 'steer' | 'queue') {
   const value = text.value.trim()
   if (!value && !attachments.value.length) return
 
@@ -309,7 +311,8 @@ function send() {
     files: attachments.value.length
       ? attachments.value.map(({ mime, filename, url }) => ({ mime, filename, url }))
       : undefined,
-    parts: mentioned.length ? mentioned : undefined
+    parts: mentioned.length ? mentioned : undefined,
+    delivery
   })
   text.value = ''
   attachments.value = []
@@ -582,7 +585,7 @@ const help = computed(() => ({
 const keysHelp = [
   '| Key | Does |',
   '| --- | --- |',
-  '| `Enter` | send (queued while the agent works) |',
+  '| `Enter` | send — steers the run in flight, queues a follow-up when idle |',
   '| `Shift+Enter` | new line |',
   '| `Tab` / `Shift+Tab` | next / previous agent (when no list is open) |',
   '| `Up` / `Down` | earlier prompts (at the start / end of the input) |',
@@ -648,7 +651,8 @@ function onKeydown(e: KeyboardEvent) {
   // `repeat`: a held Enter fires keydown again and again - one send is enough
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.repeat) {
     e.preventDefault()
-    send()
+    // like the TUI: Enter steers the run in flight, Shift-free is the default lane
+    send(props.busy ? 'steer' : undefined)
   }
 }
 </script>
@@ -1070,16 +1074,42 @@ function onKeydown(e: KeyboardEvent) {
           />
         </Transition>
         <Transition name="oc-swap" mode="out-in">
+          <!-- busy: steer injects into the run, follow-up waits for it (pi's split) -->
+          <div v-if="busy" key="busy" class="flex items-center gap-1 shrink-0">
+            <UButton
+              color="primary"
+              variant="soft"
+              size="xs"
+              icon="i-lucide-corner-up-right"
+              label="Steer"
+              class="oc-tap pointer-coarse:px-3"
+              :disabled="!text.trim() && !attachments.length"
+              title="Deliver as soon as the current tool call finishes — redirects the running agent"
+              @click="send('steer')"
+            />
+            <UButton
+              color="neutral"
+              variant="soft"
+              size="xs"
+              icon="i-lucide-list-plus"
+              label="Follow-up"
+              class="oc-tap pointer-coarse:px-3"
+              :disabled="!text.trim() && !attachments.length"
+              title="Queue this message and send it once the agent has finished"
+              @click="send('queue')"
+            />
+          </div>
           <UButton
-            :key="busy ? 'queue' : 'send'"
-            :color="busy ? 'neutral' : 'primary'"
-            :variant="busy ? 'soft' : 'solid'"
+            v-else
+            key="send"
+            color="primary"
+            variant="solid"
             size="xs"
-            :icon="busy ? 'i-lucide-list-plus' : 'i-lucide-send'"
-            :label="busy ? 'Queue' : 'Send'"
+            icon="i-lucide-send"
+            label="Send"
             class="oc-tap shrink-0 pointer-coarse:px-3"
             :disabled="!text.trim() && !attachments.length"
-            @click="send"
+            @click="send()"
           />
         </Transition>
       </div>
