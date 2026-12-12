@@ -581,7 +581,14 @@ useOpencodeEvents(directory, (event) => {
   switch (event.type) {
     case 'message.updated':
       if (props.info) upsertMessage(props.info as MessageInfo)
-      if (props.info?.sessionID === sessionId.value) lastPartEventAt = Date.now()
+      if (props.info?.sessionID === sessionId.value) {
+        lastPartEventAt = Date.now()
+        // Servers without an inbox (opencode 1.18/1.19) never emit
+        // `prompt.delivered`: the user message appearing in the transcript is
+        // the delivery. A row is keyed by the message id it will get, so this
+        // also covers a `prompt.delivered` we missed.
+        if (props.info.role === 'user') dropDeliveredSteer(props.info.id)
+      }
       break
     case 'message.part.updated':
       if (props.part) upsertPart(props.part as Part)
@@ -600,29 +607,24 @@ useOpencodeEvents(directory, (event) => {
     case 'prompt.queued':
       // admitted, waiting for the running tool call to finish: show it now
       if (props.sessionID === sessionId.value && props.inboxID && props.delivery === 'steer') {
-        const already = pendingSteers.value.find((p) => p.id === props.inboxID)
-        // the optimistic row we added on click, not yet linked to an inbox id
-        const local = pendingSteers.value.find((p) => p.localId && p.text === String(props.text || ''))
-        const entry = {
-          id: props.inboxID as string,
-          text: String(props.text || ''),
-          files: Array.isArray(props.files) ? props.files.length : 0
-        }
-        if (already) Object.assign(already, entry)
-        else if (local) Object.assign(local, entry, { localId: undefined })
-        else pendingSteers.value.push(entry)
+        const inboxID = props.inboxID as string
+        const already = pendingSteers.value.find((p) => p.inboxID === inboxID)
+        // the optimistic row we added on click, not yet linked to an inbox id.
+        // Rows are correlated by `key`, never by text: identical prompts are
+        // legal (`Continue.` twice), and matching on text would attach the
+        // event to the wrong row.
+        const local = pendingSteers.value.find((p) => !p.inboxID && p.key === pendingKey(inboxID))
+        const patch = { inboxID, text: String(props.text || ''), files: Array.isArray(props.files) ? props.files.length : 0 }
+        if (already) Object.assign(already, patch)
+        else if (local) Object.assign(local, patch)
+        else pendingSteers.value.push({ key: inboxID, ...patch })
       }
       break
     case 'prompt.delivered':
-      // now it is part of the transcript: the real bubble takes over
-      if (props.sessionID === sessionId.value) {
-        pendingSteers.value = pendingSteers.value.filter((p) => p.id !== props.inboxID)
-      }
-      break
     case 'prompt.dequeued':
-      if (props.sessionID === sessionId.value) {
-        pendingSteers.value = pendingSteers.value.filter((p) => p.id !== props.inboxID)
-      }
+      // now it is part of the transcript (or was taken back): the real bubble
+      // or nothing takes over
+      if (props.sessionID === sessionId.value) dropDeliveredSteer(props.inboxID)
       break
     case 'session.idle':
       if (props.sessionID === sessionId.value) {
@@ -677,13 +679,14 @@ useOpencodeEvents(directory, (event) => {
           busy.value = Boolean(
             last && last.info.role === 'assistant' && !last.info.time?.completed && !last.info.error
           )
-          // the inbox events may be what we missed: keep only steers whose text
-          // has not landed in the transcript yet
+          // the inbox events may be what we missed. A row is identified by its
+          // inbox id, which *is* the user message id it lands under: compare
+          // identities, never text (a new "Continue." is indistinguishable from
+          // an old one by its words). Rows not admitted yet keep waiting.
           const landed = new Set(
-            msgs.filter((m) => m.info.role === 'user')
-              .map((m) => (m.parts || []).filter((p) => p.type === 'text').map((p) => (p as { text?: string }).text || '').join('\n').trim())
+            msgs.filter((m) => m.info.role === 'user').map((m) => m.info.id)
           )
-          pendingSteers.value = pendingSteers.value.filter((p) => !landed.has(p.text.trim()))
+          pendingSteers.value = pendingSteers.value.filter((p) => !p.inboxID || !landed.has(p.inboxID))
           // the idle event itself may have been lost in the gap
           if (!busy.value) drainQueue()
         }).catch(() => {})
@@ -720,9 +723,42 @@ const queue = ref<PromptPayload[]>([])
  * Steers already admitted by opencode but not yet handed to the model. The
  * server holds them in the session inbox until the tool call in flight ends,
  * so the chat would otherwise look frozen between the click and the delivery.
- * Keyed by inbox id (= the user message id the prompt will get).
+ *
+ * `key` is the row's stable identity: it starts as the local id we mint on
+ * click and stays put, so events can never be matched to the wrong row just
+ * because two prompts happen to read the same. `inboxID` is filled in once
+ * opencode admits the prompt (= the user message id it will get).
  */
-const pendingSteers = ref<Array<{ id: string; text: string; files: number; localId?: string }>>([])
+interface PendingSteer {
+  key: string
+  inboxID?: string
+  text: string
+  files: number
+}
+const pendingSteers = ref<PendingSteer[]>([])
+/**
+ * Drop the pending row whose message has reached the conversation. `inboxID`
+ * is the user message id, so the transcript, `prompt.delivered` and
+ * `prompt.dequeued` all identify the same row. Undefined (an event without an
+ * id) is ignored rather than clearing everything.
+ */
+function dropDeliveredSteer(inboxID: unknown) {
+  if (typeof inboxID !== 'string' || !inboxID) return
+  pendingSteers.value = pendingSteers.value.filter((p) => p.inboxID !== inboxID)
+}
+/**
+ * Optimistic rows still waiting for their `prompt.queued`. opencode admits
+ * prompts in the order they were sent, so the queue is claimed first-in
+ * first-out (several steers can be in flight at once).
+ */
+const claimingSteers: string[] = []
+/** The key the next `prompt.queued` rightfully inherits, or the inbox id itself. */
+function pendingKey(inboxID: string) {
+  if (!claimingSteers.length) return inboxID
+  const attached = pendingSteers.value.find((p) => p.inboxID === inboxID)
+  if (attached) return attached.key
+  return claimingSteers.shift() ?? inboxID
+}
 // last dispatched settings so error-retry keeps the same model/agent/tools
 const lastPayload = ref<PromptPayload | null>(null)
 const promptSeed = ref<{ text: string; ts: number } | null>(null)
@@ -754,7 +790,10 @@ function dispatch(payload: PromptPayload) {
   const steer = payload.delivery === 'steer'
   if (!steer) busy.value = true
   pinnedToBottom.value = true
-  if (!steer) lastPayload.value = payload
+  // Retry replays the last *delivered* prompt with its own model/agent/tools:
+  // a steer is delivered too, so its payload must replace the earlier one or
+  // retry would pair the steer's text with the previous send's attachments.
+  lastPayload.value = { ...payload, delivery: undefined }
   const parts: Array<Record<string, unknown>> = [
     ...(payload.files || []).map((f) => ({ type: 'file', mime: f.mime, filename: f.filename, url: f.url })),
     ...(payload.text ? [{ type: 'text', text: payload.text }] : []),
@@ -762,17 +801,11 @@ function dispatch(payload: PromptPayload) {
   ]
   // a steer waits in opencode's inbox before the model sees it: show the row
   // straight away, then let the inbox events take over with the real id
-  let localId: string | undefined
-  let optimistic: (typeof pendingSteers.value)[number] | undefined
+  let key: string | undefined
   if (steer) {
-    localId = `local-steer-${++localSteerSeq}`
-    optimistic = {
-      id: localId,
-      localId,
-      text: payload.text,
-      files: payload.files?.length || 0
-    }
-    pendingSteers.value.push(optimistic)
+    key = `local-steer-${++localSteerSeq}`
+    pendingSteers.value.push({ key, text: payload.text, files: payload.files?.length || 0 })
+    claimingSteers.push(key)
   }
   api.prompt(sessionId.value, {
     parts: parts as never,
@@ -783,8 +816,16 @@ function dispatch(payload: PromptPayload) {
     // opencode names the mid-run lane "steer"; the idle lane is the default
     ...(steer ? { delivery: 'steer' as const } : {})
   }).catch((e) => {
-    if (optimistic) pendingSteers.value = pendingSteers.value.filter((p) => p !== optimistic)
-    busy.value = false
+    // drop the row by its key: `pendingSteers.value` hands back reactive
+    // proxies, so comparing the raw object would never match
+    if (key) {
+      const failed = key
+      pendingSteers.value = pendingSteers.value.filter((p) => p.key !== failed)
+      const queued = claimingSteers.indexOf(failed)
+      if (queued >= 0) claimingSteers.splice(queued, 1)
+    }
+    // a refused steer leaves the run it failed to join untouched
+    if (!steer) busy.value = false
     toast.add({ title: 'Prompt failed', description: String(e?.data?.message || e), color: 'error' })
   })
   scrollToBottom(true)
@@ -991,21 +1032,20 @@ async function abort() {
 
 /**
  * Drop a steer that has not been admitted yet. Once opencode owns it (the row
- * has a real inbox id) it is read-only: the run is about to pick it up, and
- * the inbox cancel route has no legacy equivalent to proxy to.
- */
 /**
  * Take a waiting steer back: cancel it in opencode's inbox when the server
  * already owns it, drop the row either way, and put the text back in the prompt
  * box so it can be edited and sent again.
  */
-async function recallSteer(item: { id: string; localId?: string; text: string }) {
-  const wasAdmitted = !item.localId
-  pendingSteers.value = pendingSteers.value.filter((p) => p.id !== item.id)
+async function recallSteer(item: PendingSteer) {
+  pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
+  const queued = claimingSteers.indexOf(item.key)
+  if (queued >= 0) claimingSteers.splice(queued, 1)
   promptSeed.value = { text: item.text, ts: Date.now() }
-  if (!wasAdmitted) return
+  // still ours to cancel: opencode has not admitted it yet
+  if (!item.inboxID) return
   try {
-    await api.cancelInbox(sessionId.value, item.id)
+    await api.cancelInbox(sessionId.value, item.inboxID)
   } catch (e) {
     // the run may have picked it up in the meantime: it is in the transcript now
     toast.add({
@@ -1354,7 +1394,7 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
           <div v-if="pendingSteers.length" class="px-3 sm:px-4 py-1 space-y-1">
             <div
               v-for="item in pendingSteers"
-              :key="item.id"
+              :key="item.key"
               class="oc-appear oc-steer-pending flex items-start gap-2 rounded-sm border border-dashed border-primary/40 bg-primary/5 px-2.5 py-1.5 text-xs"
             >
               <UIcon name="i-lucide-corner-up-right" class="size-3.5 text-primary shrink-0 mt-0.5" />
