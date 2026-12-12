@@ -373,15 +373,13 @@ const preview = ref<{ url: string; filename: string } | null>(null)
 
 defineExpose({ addFiles })
 
-// ---- slash-command autocomplete ----
+// ---- slash-command autocomplete: fuzzy match, ranked (see useSlashCommands) ----
 const slashMatches = computed(() => {
   const value = text.value
   if (!value.startsWith('/') || value.includes('\n')) return []
-  const firstToken = value.slice(1).split(' ')[0] || ''
   if (value.includes(' ')) return [] // command chosen, user is typing arguments
-  return (props.commands || [])
-    .filter((c) => c.name.toLowerCase().startsWith(firstToken.toLowerCase()))
-    .slice(0, 8)
+  const firstToken = value.slice(1).split(' ')[0] || ''
+  return slashCommandMatches(props.commands || [], firstToken)
 })
 
 function pickCommand(name: string) {
