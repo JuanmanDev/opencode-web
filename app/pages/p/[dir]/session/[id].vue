@@ -597,6 +597,33 @@ useOpencodeEvents(directory, (event) => {
         messages.value = messages.value.filter((m) => m.info.id !== props.messageID)
       }
       break
+    case 'prompt.queued':
+      // admitted, waiting for the running tool call to finish: show it now
+      if (props.sessionID === sessionId.value && props.inboxID && props.delivery === 'steer') {
+        const already = pendingSteers.value.find((p) => p.id === props.inboxID)
+        // the optimistic row we added on click, not yet linked to an inbox id
+        const local = pendingSteers.value.find((p) => p.localId && p.text === String(props.text || ''))
+        const entry = {
+          id: props.inboxID as string,
+          text: String(props.text || ''),
+          files: Array.isArray(props.files) ? props.files.length : 0
+        }
+        if (already) Object.assign(already, entry)
+        else if (local) Object.assign(local, entry, { localId: undefined })
+        else pendingSteers.value.push(entry)
+      }
+      break
+    case 'prompt.delivered':
+      // now it is part of the transcript: the real bubble takes over
+      if (props.sessionID === sessionId.value) {
+        pendingSteers.value = pendingSteers.value.filter((p) => p.id !== props.inboxID)
+      }
+      break
+    case 'prompt.dequeued':
+      if (props.sessionID === sessionId.value) {
+        pendingSteers.value = pendingSteers.value.filter((p) => p.id !== props.inboxID)
+      }
+      break
     case 'session.idle':
       if (props.sessionID === sessionId.value) {
         onSessionIdle()
@@ -650,6 +677,13 @@ useOpencodeEvents(directory, (event) => {
           busy.value = Boolean(
             last && last.info.role === 'assistant' && !last.info.time?.completed && !last.info.error
           )
+          // the inbox events may be what we missed: keep only steers whose text
+          // has not landed in the transcript yet
+          const landed = new Set(
+            msgs.filter((m) => m.info.role === 'user')
+              .map((m) => (m.parts || []).filter((p) => p.type === 'text').map((p) => (p as { text?: string }).text || '').join('\n').trim())
+          )
+          pendingSteers.value = pendingSteers.value.filter((p) => !landed.has(p.text.trim()))
           // the idle event itself may have been lost in the gap
           if (!busy.value) drainQueue()
         }).catch(() => {})
@@ -682,6 +716,13 @@ type PromptPayload = {
 
 // prompts sent while the agent is busy wait in a queue and fire on idle
 const queue = ref<PromptPayload[]>([])
+/**
+ * Steers already admitted by opencode but not yet handed to the model. The
+ * server holds them in the session inbox until the tool call in flight ends,
+ * so the chat would otherwise look frozen between the click and the delivery.
+ * Keyed by inbox id (= the user message id the prompt will get).
+ */
+const pendingSteers = ref<Array<{ id: string; text: string; files: number; localId?: string }>>([])
 // last dispatched settings so error-retry keeps the same model/agent/tools
 const lastPayload = ref<PromptPayload | null>(null)
 const promptSeed = ref<{ text: string; ts: number } | null>(null)
@@ -705,17 +746,34 @@ function continueRun() {
   dispatch({ ...(lastPayload.value || {} as PromptPayload), text: 'Continue.', parts: undefined })
 }
 
+let localSteerSeq = 0
+
 function dispatch(payload: PromptPayload) {
   // a steer lands mid-run: keep following the live reply instead of pretending
   // a fresh turn started (the stream tells us when the run really ends)
-  if (payload.delivery !== 'steer') busy.value = true
+  const steer = payload.delivery === 'steer'
+  if (!steer) busy.value = true
   pinnedToBottom.value = true
-  if (payload.delivery !== 'steer') lastPayload.value = payload
+  if (!steer) lastPayload.value = payload
   const parts: Array<Record<string, unknown>> = [
     ...(payload.files || []).map((f) => ({ type: 'file', mime: f.mime, filename: f.filename, url: f.url })),
     ...(payload.text ? [{ type: 'text', text: payload.text }] : []),
     ...(payload.parts || [])
   ]
+  // a steer waits in opencode's inbox before the model sees it: show the row
+  // straight away, then let the inbox events take over with the real id
+  let localId: string | undefined
+  let optimistic: (typeof pendingSteers.value)[number] | undefined
+  if (steer) {
+    localId = `local-steer-${++localSteerSeq}`
+    optimistic = {
+      id: localId,
+      localId,
+      text: payload.text,
+      files: payload.files?.length || 0
+    }
+    pendingSteers.value.push(optimistic)
+  }
   api.prompt(sessionId.value, {
     parts: parts as never,
     model: payload.model,
@@ -723,8 +781,9 @@ function dispatch(payload: PromptPayload) {
     variant: payload.variant,
     tools: payload.tools,
     // opencode names the mid-run lane "steer"; the idle lane is the default
-    ...(payload.delivery === 'steer' ? { delivery: 'steer' as const } : {})
+    ...(steer ? { delivery: 'steer' as const } : {})
   }).catch((e) => {
+    if (optimistic) pendingSteers.value = pendingSteers.value.filter((p) => p !== optimistic)
     busy.value = false
     toast.add({ title: 'Prompt failed', description: String(e?.data?.message || e), color: 'error' })
   })
@@ -928,6 +987,16 @@ async function abort() {
   } catch {
     toast.add({ title: 'Abort failed', color: 'error' })
   }
+}
+
+/**
+ * Drop a steer that has not been admitted yet. Once opencode owns it (the row
+ * has a real inbox id) it is read-only: the run is about to pick it up, and
+ * the inbox cancel route has no legacy equivalent to proxy to.
+ */
+function cancelPendingSteer(item: { id: string; localId?: string }) {
+  if (!item.localId) return
+  pendingSteers.value = pendingSteers.value.filter((p) => p.id !== item.id)
 }
 
 // current activity while busy: last running tool, else reasoning/thinking
@@ -1255,6 +1324,37 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
             </div>
             <Markdown :text="n.text" />
           </div>
+          <!-- steers admitted by opencode but not handed to the model yet -->
+          <CollapseTransition>
+          <div v-if="pendingSteers.length" class="px-3 sm:px-4 py-1 space-y-1">
+            <div
+              v-for="item in pendingSteers"
+              :key="item.id"
+              class="oc-appear oc-steer-pending flex items-start gap-2 rounded-sm border border-dashed border-primary/40 bg-primary/5 px-2.5 py-1.5 text-xs"
+            >
+              <UIcon name="i-lucide-corner-up-right" class="size-3.5 text-primary shrink-0 mt-0.5" />
+              <div class="flex-1 min-w-0">
+                <div class="flex items-center gap-1.5 text-[10px] uppercase tracking-widest text-primary/80">
+                  <span>steer</span>
+                  <UIcon name="i-lucide-loader-circle" class="size-3 animate-spin" />
+                  <span class="normal-case tracking-normal text-dimmed">waiting for the current tool call to finish</span>
+                </div>
+                <div class="truncate font-mono text-muted">{{ item.text }}</div>
+                <div v-if="item.files" class="text-[10px] text-dimmed">{{ item.files }} attachment{{ item.files > 1 ? 's' : '' }}</div>
+              </div>
+              <UButton
+                v-if="item.localId"
+                icon="i-lucide-x"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                class="relative oc-tap-zone"
+                aria-label="Discard this steer"
+                @click="cancelPendingSteer(item)"
+              />
+            </div>
+          </div>
+          </CollapseTransition>
           <ChatWorking v-if="busy" :activity="activity" :since="workingSince" />
 
           <!-- queued follow-ups (steers never wait here: the server holds them) -->

@@ -561,6 +561,41 @@ describe('normalizeEvent: opencode 2.x -> 1.18 dialect', () => {
   })
 })
 
+describe('projector: session inbox', () => {
+  const SID = 'ses_ec3796f95ffev3V081DsqtlNfz'
+
+  it('announces an enqueued steer, then its delivery, so the UI can show it while it waits', () => {
+    const { all } = replay2x(events2x('ask'))
+    const enqueued = all.find((e) => e.type === 'prompt.queued')
+    expect(enqueued?.properties).toMatchObject({
+      sessionID: SID,
+      inboxID: 'msg_13c869070001rAaj5F74axiFYb',
+      delivery: 'steer',
+      type: 'user',
+      text: 'ask me'
+    })
+    const delivered = all.find((e) => e.type === 'prompt.delivered')
+    expect(delivered?.properties).toEqual({ sessionID: SID, inboxID: 'msg_13c869070001rAaj5F74axiFYb' })
+    // enqueued first, delivered later: the pending row is removed only on delivery
+    expect(all.findIndex((e) => e.type === 'prompt.queued'))
+      .toBeLessThan(all.findIndex((e) => e.type === 'prompt.delivered'))
+    // and the message itself still lands in the transcript under the inbox id
+    expect(all.some((e) => e.type === 'message.updated' && e.properties.info?.id === 'msg_13c869070001rAaj5F74axiFYb'))
+      .toBe(true)
+  })
+
+  it('reports a cancelled inbox item so a pending row can go away', () => {
+    const { all } = replay2x([
+      { type: 'session.created', created: 0, data: { sessionID: SID, info: { id: SID, time: { created: 1, updated: 1 } } } } as V2Event,
+      { type: 'session.inbox.enqueued', created: 1, data: { sessionID: SID, inboxID: 'msg_x', item: { type: 'user', delivery: 'queue', payload: { text: 'later' } } } } as V2Event,
+      { type: 'session.inbox.cancelled', created: 2, data: { sessionID: SID, inboxID: 'msg_x' } } as V2Event
+    ])
+    expect(all.find((e) => e.type === 'prompt.queued')?.properties.delivery).toBe('queue')
+    expect(all.find((e) => e.type === 'prompt.dequeued')?.properties).toEqual({ sessionID: SID, inboxID: 'msg_x' })
+    expect(all.some((e) => e.type === 'prompt.delivered')).toBe(false)
+  })
+})
+
 describe('projector: opencode 2.x capture', () => {
   it('projects a text turn whose parts match the REST snapshot by id', () => {
     const { all } = replay2x(events2x('text'))
