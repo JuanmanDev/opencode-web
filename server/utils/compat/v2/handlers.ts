@@ -85,7 +85,9 @@ export function v2Capabilities(dialect?: V2Dialect): Capabilities {
       questions: true,
       permissions: true,
       todos: true,
-      cost: true
+      cost: true,
+      // 2.x admits prompts into a session inbox before the run picks them up
+      inbox: true
     }
   }
   return {
@@ -103,7 +105,9 @@ export function v2Capabilities(dialect?: V2Dialect): Capabilities {
     questions: true,
     permissions: true,
     todos: true,
-    cost: false
+    cost: false,
+    // 1.18/1.19 have no inbox: a prompt is handed straight to the run
+    inbox: false
   }
 }
 
@@ -1090,6 +1094,17 @@ export function createV2Handler(deps: {
     }],
     ['POST', 'session/:id/abort', async (ctx) => {
       await ctx.call(`/api/session/${enc(ctx.params.id!)}/interrupt`, { method: 'POST' })
+      return true
+    }],
+    // Dub a prompt back out of the session inbox before the run picks it up.
+    // 1.18/1.19 have no inbox (nothing ever waits there), so it is a no-op.
+    ['DELETE', 'session/:id/inbox/:inboxID', async (ctx) => {
+      if (two()) {
+        await ctx.call(
+          `/api/session/${enc(ctx.params.id!)}/inbox/${enc(ctx.params.inboxID!)}`,
+          { method: 'DELETE' }
+        )
+      }
       return true
     }],
     ['GET', 'session/:id/message', (ctx) => {

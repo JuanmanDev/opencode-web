@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import type { Capabilities } from '~/composables/useCapabilities'
+import { pickedFromParts } from '~/composables/useMentions'
+import { steerMessageId } from '~/utils/messageId'
+import { steerFromInbox } from '~/utils/steerPayload'
 import type {
   AgentInfo,
   MessageInfo,
@@ -581,7 +584,22 @@ useOpencodeEvents(directory, (event) => {
   switch (event.type) {
     case 'message.updated':
       if (props.info) upsertMessage(props.info as MessageInfo)
-      if (props.info?.sessionID === sessionId.value) lastPartEventAt = Date.now()
+      if (props.info?.sessionID === sessionId.value) {
+        lastPartEventAt = Date.now()
+        // Servers without an inbox (opencode 1.18/1.19) never emit
+        // `prompt.delivered`: the user message appearing in the transcript is
+        // the delivery. A row is keyed by the message id it will get, so this
+        // also covers a `prompt.delivered` we missed.
+        if (props.info.role === 'user') {
+          // our own steer: its payload is already bound by id
+          dropDeliveredSteer(props.info.id)
+          // an idle send has a server-chosen id; bind the payload we sent
+          if (!deliveredPayloads.has(props.info.id) && lastIdlePayload.value) {
+            deliveredPayloads.set(props.info.id, { ...lastIdlePayload.value, delivery: undefined })
+            lastIdlePayload.value = null
+          }
+        }
+      }
       break
     case 'message.part.updated':
       if (props.part) upsertPart(props.part as Part)
@@ -595,6 +613,80 @@ useOpencodeEvents(directory, (event) => {
     case 'message.removed':
       if (props.sessionID === sessionId.value) {
         messages.value = messages.value.filter((m) => m.info.id !== props.messageID)
+      }
+      break
+    case 'prompt.queued':
+      // admitted, waiting for the running tool call to finish: show it now
+      if (props.sessionID === sessionId.value && props.inboxID && props.delivery === 'steer') {
+        const inboxID = props.inboxID as string
+        // The inbox id is the message id we chose when sending, so the row is
+        // identified exactly — no send-order guessing.
+        // taken back while the POST was still in flight: the row is already
+        // gone, but it is ours, so cancel instead of showing it
+        if (recalledSteers.has(inboxID)) {
+          const pending = recalledSteers.get(inboxID)!
+          recalledSteers.delete(inboxID)
+          // the admission is here: the row now has a real inbox id, so a failed
+          // cancellation restores a row that can be cancelled again
+          pending.inboxID = inboxID
+          pending.recalling = true
+          cancelInboxQuietly(inboxID).then((cancelled) => {
+            if (cancelled) {
+              // gone upstream: the recall can finish, so the draft comes back
+              deliveredPayloads.delete(pending.key)
+              seedFromPayload(pending.payload)
+            } else {
+              // still deliverable: show the row again so it can be retried
+              pending.recalling = false
+              if (!pendingSteers.value.some((p) => p.key === pending.key)) {
+                pendingSteers.value.push(pending)
+              }
+            }
+          })
+          return
+        }
+        const files = Array.isArray(props.files) ? props.files : []
+        const agents = Array.isArray(props.agents) ? props.agents : []
+        const row = pendingSteers.value.find((p) => p.key === inboxID)
+        // no local row (another tab sent it, or we reloaded): the inbox payload
+        // is all we know, so rebuild the send from it — the `@path` files come
+        // back as mention picks, inline files as attachments, and agents as
+        // agent mentions — or a recall from here would restore only the text
+        const rebuilt = row ? undefined : steerFromInbox({ text: props.text, files, agents }, directory.value)
+        // count actual attachments: an `@path` mention is a file in the inbox
+        // payload too, but it is not an attachment the row should advertise
+        const attachments = rebuilt ? rebuilt.files.length : files.length
+        const patch = { inboxID, text: String(props.text || ''), files: attachments }
+        if (row) Object.assign(row, patch)
+        else {
+          pendingSteers.value.push({
+            key: inboxID,
+            ...patch,
+            payload: {
+              text: rebuilt!.text,
+              files: rebuilt!.files.length ? rebuilt!.files : undefined,
+              parts: rebuilt!.parts.length ? rebuilt!.parts : undefined
+            }
+          })
+        }
+      }
+      break
+    case 'prompt.delivered':
+      // it is part of the transcript now: the real bubble takes over, and the
+      // send behind it becomes what Retry replays
+      if (props.sessionID === sessionId.value) {
+        if (props.inboxID) recalledSteers.delete(props.inboxID)
+        dropDeliveredSteer(props.inboxID)
+      }
+      break
+    case 'prompt.dequeued':
+      // taken back before delivery: nothing lands, so no row and no retry send
+      if (props.sessionID === sessionId.value) {
+        if (props.inboxID) {
+          recalledSteers.delete(props.inboxID)
+          deliveredPayloads.delete(props.inboxID)
+        }
+        dropDeliveredSteer(props.inboxID, { delivered: false })
       }
       break
     case 'session.idle':
@@ -650,6 +742,18 @@ useOpencodeEvents(directory, (event) => {
           busy.value = Boolean(
             last && last.info.role === 'assistant' && !last.info.time?.completed && !last.info.error
           )
+          // the inbox events may be what we missed. A row is identified by the
+          // message id it was sent with (`key`, echoed as the inbox id), which
+          // *is* the id it lands under: compare identities, never text (a new
+          // "Continue." is indistinguishable from an old one by its words).
+          // Rows whose message is already in the transcript are delivered — on
+          // 1.18/1.19 that is the only delivery signal there is.
+          const landed = new Set(
+            msgs.filter((m) => m.info.role === 'user').map((m) => m.info.id)
+          )
+          pendingSteers.value = pendingSteers.value.filter(
+            (p) => !landed.has(p.key) && (!p.inboxID || !landed.has(p.inboxID))
+          )
           // the idle event itself may have been lost in the gap
           if (!busy.value) drainQueue()
         }).catch(() => {})
@@ -671,13 +775,84 @@ type PromptPayload = {
   files?: Array<{ mime: string; filename: string; url: string }>
   /** @ mentions (file / agent parts), sent after the text like opencode does */
   parts?: Array<Record<string, unknown>>
+  /**
+   * How the message reaches a running agent (pi's steer / follow-up split):
+   * - `steer`: admitted now, delivered as soon as the tool call in flight ends,
+   *   so it redirects the run instead of waiting for it.
+   * - `queue` (default): held by the web UI and sent once the agent is idle.
+   */
+  delivery?: 'steer' | 'queue'
 }
 
 // prompts sent while the agent is busy wait in a queue and fire on idle
 const queue = ref<PromptPayload[]>([])
-// last dispatched settings so error-retry keeps the same model/agent/tools
-const lastPayload = ref<PromptPayload | null>(null)
-const promptSeed = ref<{ text: string; ts: number } | null>(null)
+/**
+ * Steers already admitted by opencode but not yet handed to the model. The
+ * server holds them in the session inbox until the tool call in flight ends,
+ * so the chat would otherwise look frozen between the click and the delivery.
+ *
+ * `key` is the row's stable identity: it starts as the local id we mint on
+ * click and stays put, so events can never be matched to the wrong row just
+ * because two prompts happen to read the same. `inboxID` is filled in once
+ * opencode admits the prompt (= the user message id it will get).
+ */
+interface PendingSteer {
+  key: string
+  inboxID?: string
+  text: string
+  files: number
+  /** a recall is waiting for the cancellation to be confirmed upstream */
+  recalling?: boolean
+  /** the original send, so a recall restores the prompt exactly (attachments and all) */
+  payload: PromptPayload
+}
+const pendingSteers = ref<PendingSteer[]>([])
+/**
+ * Drop the pending row whose message has reached the conversation.
+ *
+ * The id is the message id the prompt was sent with (`key`), which opencode
+ * echoes back as the inbox id on 2.x *and* uses for the user message itself on
+ * every dialect. Matching `key` too is what clears a row on 1.18/1.19, where no
+ * inbox (and so no `prompt.delivered`) exists: the transcript landing is the
+ * delivery. Undefined (an event without an id) is ignored rather than clearing
+ * everything.
+ */
+function dropDeliveredSteer(messageID: unknown, opts: { delivered?: boolean } = {}) {
+  if (typeof messageID !== 'string' || !messageID) return
+  pendingSteers.value = pendingSteers.value.filter((p) => {
+    if (p.key !== messageID && p.inboxID !== messageID) return true
+    // it reached the transcript: Retry must replay this send, not the next one
+    if (opts.delivered !== false) deliveredPayloads.set(p.key, { ...p.payload, delivery: undefined })
+    return false
+  })
+}
+/**
+ * Steers the user took back while their admission request was still in flight.
+ * The row cannot be cancelled yet (no inbox id), so the intent is remembered
+ * (with the row, so a failed cancellation can put it back) and the steer is
+ * cancelled the moment opencode admits it — otherwise it would be delivered
+ * and its row would reappear.
+ */
+const recalledSteers = new Map<string, PendingSteer>()
+/**
+ * The exact send behind each client-chosen steer id. Retry must replay the
+ * prompt the last *delivered* user message came from: a later steer that was
+ * refused or recalled never reaches the transcript, so it must not overwrite
+ * the attachments/settings Retry replays.
+ */
+const deliveredPayloads = new Map<string, PromptPayload>()
+/** Settings of the most recent send, whatever lane: what Continue reuses. */
+const lastSettings = ref<PromptPayload | null>(null)
+/** The last idle send; its server-chosen id is unknown until the message lands. */
+const lastIdlePayload = ref<PromptPayload | null>(null)
+/** What the prompt box should take back for editing (text, attachments, mention picks). */
+type PromptSeed = {
+  text: string
+  ts: number
+  files?: PromptPayload['files']
+  picked?: Array<{ kind: 'agent' | 'file' | 'folder'; value: string }>
+}
+const promptSeed = ref<PromptSeed | null>(null)
 
 function retryLast() {
   const lastUser = [...messages.value].reverse().find((m) => m.info.role === 'user')
@@ -691,30 +866,69 @@ function retryLast() {
     toast.add({ title: 'Nothing to retry', color: 'warning' })
     return
   }
-  dispatch({ ...(lastPayload.value || {} as PromptPayload), text })
+  // the payload that belongs to that message, not merely the last one sent
+  const remembered = lastUser ? deliveredPayloads.get(lastUser.info.id) : undefined
+  dispatch({ ...(remembered || lastIdlePayload.value || {} as PromptPayload), text, delivery: undefined })
 }
 
 function continueRun() {
-  dispatch({ ...(lastPayload.value || {} as PromptPayload), text: 'Continue.', parts: undefined })
+  dispatch({ ...(lastSettings.value || {} as PromptPayload), text: 'Continue.', parts: undefined })
 }
 
 function dispatch(payload: PromptPayload) {
-  busy.value = true
+  // a steer lands mid-run: keep following the live reply instead of pretending
+  // a fresh turn started (the stream tells us when the run really ends)
+  const steer = payload.delivery === 'steer'
+  if (!steer) busy.value = true
   pinnedToBottom.value = true
-  lastPayload.value = payload
+  // Continue reuses the latest settings, whichever lane sent them; Retry uses
+  // the payload bound to the delivered message (see `deliveredPayloads`).
+  lastSettings.value = { ...payload, delivery: undefined }
+  if (!steer) lastIdlePayload.value = { ...payload, delivery: undefined }
   const parts: Array<Record<string, unknown>> = [
     ...(payload.files || []).map((f) => ({ type: 'file', mime: f.mime, filename: f.filename, url: f.url })),
     ...(payload.text ? [{ type: 'text', text: payload.text }] : []),
     ...(payload.parts || [])
   ]
+  // a steer waits in opencode's inbox before the model sees it: show the row
+  // straight away. The message id is chosen here and echoed back by every
+  // inbox event, so the row and its admission correlate by id instead of by
+  // send order (concurrent steers can be admitted out of order, and two
+  // prompts may legitimately read the same).
+  let key: string | undefined
+  if (steer) {
+    key = steerMessageId()
+    // Retry replays the send that is actually in the transcript: only a row
+    // that reaches delivery (or is adopted from another tab) contributes.
+    deliveredPayloads.set(key, { ...payload, delivery: undefined })
+    pendingSteers.value.push({ key, text: payload.text, files: payload.files?.length || 0, payload })
+  }
   api.prompt(sessionId.value, {
     parts: parts as never,
     model: payload.model,
     agent: payload.agent,
     variant: payload.variant,
-    tools: payload.tools
+    tools: payload.tools,
+    // opencode names the mid-run lane "steer"; the idle lane is the default
+    ...(steer ? { delivery: 'steer' as const, messageID: key } : {})
   }).catch((e) => {
-    busy.value = false
+    if (key) {
+      const row = pendingSteers.value.find((p) => p.key === key)
+      // Admitted before the request failed (the event beat the response): the
+      // server owns the steer now, so the row must stay and stay cancelable.
+      // Only a row that was never admitted is a false pending row.
+      if (row?.inboxID) {
+        recalledSteers.delete(key)
+      } else {
+        // refused before admission: it never reaches the transcript, so it must
+        // not become the send Retry replays
+        forgetPendingSteer(key)
+        recalledSteers.delete(key)
+        deliveredPayloads.delete(key)
+      }
+    }
+    // a refused steer leaves the run it failed to join untouched
+    if (!steer) busy.value = false
     toast.add({ title: 'Prompt failed', description: String(e?.data?.message || e), color: 'error' })
   })
   scrollToBottom(true)
@@ -876,10 +1090,16 @@ function send(payload: PromptPayload) {
     return
   }
   if (busy.value) {
+    // steer injects into the run in flight; everything else keeps waiting here
+    if (payload.delivery === 'steer') {
+      dispatch({ ...payload, delivery: 'steer' })
+      return
+    }
     queue.value.push(payload)
     return
   }
-  dispatch(payload)
+  // nothing is running: a steer is just a normal prompt
+  dispatch({ ...payload, delivery: undefined })
 }
 
 // `busy` also drops between the steps of one run (an assistant message
@@ -911,6 +1131,89 @@ async function abort() {
   } catch {
     toast.add({ title: 'Abort failed', color: 'error' })
   }
+}
+
+/** Seed the prompt box with a whole send, so recalling it loses nothing. */
+function seedFromPayload(payload: PromptPayload) {
+  promptSeed.value = {
+    text: payload.text,
+    // a follow-up may be files only; a steer may carry `@` mention parts
+    files: payload.files,
+    picked: pickedFromParts(payload.parts),
+    ts: Date.now()
+  }
+}
+
+/**
+ * Take a waiting steer back into the prompt box, or refuse to touch it.
+ *
+ * The draft is only restored once the steer is really gone upstream: a
+ * cancellation that fails leaves it deliverable, so restoring it first would
+ * both lie about the run (the text reappears while the steer can still land)
+ * and lose the chance to try again.
+ */
+async function recallSteer(item: PendingSteer) {
+  if (item.recalling) return
+
+  // Nothing to cancel: the server hands prompts straight to the run (1.18/1.19)
+  // and no inbox exists, so a "recall" would promise something it cannot do.
+  if (!caps.value.inbox) {
+    toast.add({
+      title: 'This server cannot take a steer back',
+      description: 'opencode holds steers in a session inbox on 2.x only; here the message is already on its way.',
+      color: 'warning'
+    })
+    return
+  }
+
+  // Not admitted yet: the POST is still in flight, so the cancellation must
+  // wait for the inbox id. The intent is remembered (with the row) and the
+  // recall finishes when `prompt.queued` arrives — or the row returns if the
+  // cancel does not go through.
+  if (!item.inboxID) {
+    recalledSteers.set(item.key, item)
+    pendingSteers.value = pendingSteers.value.filter((p) => p.key !== item.key)
+    return
+  }
+
+  item.recalling = true
+  try {
+    await api.cancelInbox(sessionId.value, item.inboxID)
+  } catch (e) {
+    // the run may have picked it up in the meantime: it is in the transcript now
+    toast.add({
+      title: 'Could not take that steer back',
+      description: String((e as { data?: { message?: string } })?.data?.message || e),
+      color: 'warning'
+    })
+    // keep the row (and the text in it): the steer may still be delivered
+    item.recalling = false
+    syncMessages(300)
+    return
+  }
+  forgetPendingSteer(item.key)
+  deliveredPayloads.delete(item.key)
+  seedFromPayload(item.payload)
+}
+
+/** Drop a row: it no longer describes a steer worth showing. */
+function forgetPendingSteer(key: string) {
+  pendingSteers.value = pendingSteers.value.filter((p) => p.key !== key)
+}
+
+/** Cancel an admitted steer we no longer want; resolves to whether it is gone. */
+function cancelInboxQuietly(inboxID: string) {
+  return api.cancelInbox(sessionId.value, inboxID)
+    .then(() => true)
+    .catch(() => { syncMessages(300); return false })
+}
+
+/** Move a queued follow-up back into the prompt box to edit and resend it. */
+function recallFollowUp(index: number) {
+  const [item] = queue.value.splice(index, 1)
+  if (!item) return
+  // the whole send comes back, not just its text: a follow-up may be files only
+  seedFromPayload(item)
 }
 
 // current activity while busy: last running tool, else reasoning/thinking
@@ -1238,9 +1541,47 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
             </div>
             <Markdown :text="n.text" />
           </div>
+          <!-- steers admitted by opencode but not handed to the model yet -->
+          <CollapseTransition>
+          <div v-if="pendingSteers.length" class="px-3 sm:px-4 py-1 space-y-1">
+            <div
+              v-for="item in pendingSteers"
+              :key="item.key"
+              class="oc-appear oc-steer-pending flex items-start gap-2 rounded-sm border border-dashed border-primary/40 bg-primary/5 px-2.5 py-1.5 text-xs"
+            >
+              <UIcon name="i-lucide-corner-up-right" class="size-3.5 text-primary shrink-0 mt-0.5" />
+              <div class="flex-1 min-w-0">
+                <div class="flex items-center gap-1.5 text-[10px] uppercase tracking-widest text-primary/80">
+                  <span>steer</span>
+                  <UIcon name="i-lucide-loader-circle" class="size-3 animate-spin" />
+                  <span class="normal-case tracking-normal text-dimmed">waiting for the current tool call to finish</span>
+                </div>
+                <div class="truncate font-mono text-muted">{{ item.text }}</div>
+                <div v-if="item.files" class="text-[10px] text-dimmed">{{ item.files }} attachment{{ item.files > 1 ? 's' : '' }}</div>
+              </div>
+              <UButton
+                v-if="caps.inbox"
+                icon="i-lucide-undo-2"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                class="relative oc-tap-zone shrink-0"
+                aria-label="Move back to the input box"
+                title="Move back to the input box to edit it"
+                @click="recallSteer(item)"
+              />
+              <UTooltip
+                v-else
+                text="This server has no session inbox: the steer cannot be taken back"
+              >
+                <UIcon name="i-lucide-lock" class="size-3.5 text-dimmed shrink-0 mt-0.5" />
+              </UTooltip>
+            </div>
+          </div>
+          </CollapseTransition>
           <ChatWorking v-if="busy" :activity="activity" :since="workingSince" />
 
-          <!-- queued prompts -->
+          <!-- queued follow-ups (steers never wait here: the server holds them) -->
           <CollapseTransition>
           <div v-if="queue.length" class="px-3 sm:px-4 py-1 space-y-1">
             <div
@@ -1251,12 +1592,22 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
               <UIcon name="i-lucide-clock" class="size-3.5 text-dimmed shrink-0" />
               <span class="truncate flex-1 font-mono text-muted">{{ item.text }}</span>
               <UButton
+                icon="i-lucide-undo-2"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                class="relative oc-tap-zone"
+                aria-label="Move back to the input box"
+                title="Move back to the input box to edit it"
+                @click="recallFollowUp(i)"
+              />
+              <UButton
                 icon="i-lucide-x"
                 size="xs"
                 color="neutral"
                 variant="ghost"
                 class="relative oc-tap-zone"
-                aria-label="Remove queued prompt"
+                aria-label="Remove queued follow-up"
                 @click="queue.splice(i, 1)"
               />
             </div>
@@ -1294,6 +1645,7 @@ useHead(() => ({ title: `${session.value?.title || 'Chat'} · opencode web` }))
       :queue-length="queue.length"
       :commands="allCommands"
       :seed="promptSeed"
+      @seed-consumed="promptSeed = null"
       :busy="busy"
       :directory="directory"
       @send="send"

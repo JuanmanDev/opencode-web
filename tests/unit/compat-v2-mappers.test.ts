@@ -475,6 +475,15 @@ describe('prompts and commands', () => {
     expect(body.prompt.text).toBe('x.md:\n````\n```js\nx\n```\n````')
   })
 
+  it('carries the delivery lane through to the v2 inbox', () => {
+    // steer: inject once the current tool call finishes; queue: after the agent is idle
+    expect(promptBody({ parts: [{ type: 'text', text: 'a' }] }).delivery).toBe('steer')
+    expect(promptBody({ parts: [{ type: 'text', text: 'a' }], delivery: 'steer' }).delivery).toBe('steer')
+    expect(promptBody({ parts: [{ type: 'text', text: 'a' }], delivery: 'queue' }).delivery).toBe('queue')
+    // anything else falls back to the mid-run lane legacy clients always used
+    expect(promptBody({ parts: [{ type: 'text', text: 'a' }], delivery: 'bogus' }).delivery).toBe('steer')
+  })
+
   it('maps an admitted prompt back to a user message', () => {
     const admitted = fx('session-prompt-todo.json').data
     const msg = userMessage({ id: admitted.id, time: { created: admitted.timeCreated }, ...admitted.prompt }, { sessionID: SID })

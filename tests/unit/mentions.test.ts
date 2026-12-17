@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentMatches, applyMention, mentionAt, mentionParts, toFileUrl } from '../../app/composables/useMentions'
+import { agentMatches, applyMention, mentionAt, mentionParts, pickedFromParts, toFileUrl } from '../../app/composables/useMentions'
 import { findToLegacy } from '../../server/utils/compat/v2/mappers'
 
 describe('@ mentions', () => {
@@ -66,5 +66,22 @@ describe('@ mentions', () => {
   it('maps the v2 fs/find answer to 1.x /find/file paths', () => {
     expect(findToLegacy([{ path: 'src', type: 'directory' }, { path: 'src\\a.ts', type: 'file' }, { type: 'file' }]))
       .toEqual(['src/', 'src/a.ts'])
+  })
+
+  it('recovers a recalled prompt\'s mention picks from its parts', () => {
+    const parts = mentionParts('compare @src/game/loop.ts with @src/ and ask @general', [
+      { kind: 'file', value: 'src/game/loop.ts' },
+      { kind: 'folder', value: 'src/' },
+      { kind: 'agent', value: 'general' }
+    ], '/projects/app')
+    expect(pickedFromParts(parts)).toEqual([
+      { kind: 'file', value: 'src/game/loop.ts' },
+      { kind: 'folder', value: 'src/' },
+      { kind: 'agent', value: 'general' }
+    ])
+    // a plain attachment is a file part without an `@` source: not a mention
+    expect(pickedFromParts([{ type: 'file', mime: 'image/png', filename: 'a.png', url: 'data:image/png;base64,AA==' }]))
+      .toEqual([])
+    expect(pickedFromParts(undefined)).toEqual([])
   })
 })

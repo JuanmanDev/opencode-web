@@ -848,8 +848,13 @@ function fence(name: string, text: string): string {
  * them first); `tools` and `system` have no v2 equivalent. Text attachments
  * are inlined as fenced blocks: the OpenAI-compatible chat path rejects
  * non-image files.
+ *
+ * `delivery` mirrors pi's steer/follow-up split. v2 takes `steer` (inject
+ * after the current tool call finishes, mid-run) or `queue` (deliver once the
+ * agent is idle, as a new turn). Legacy clients that never send one keep
+ * `steer`, which is what the v2 protocol used to hard-code.
  */
-export function promptBody(legacyBody: any): { prompt: any; id?: string; delivery: 'steer'; resume?: boolean } {
+export function promptBody(legacyBody: any): { prompt: any; id?: string; delivery: 'steer' | 'queue'; resume?: boolean } {
   const parts = asArray(legacyBody?.parts)
   const texts = parts.filter((p) => p?.type === 'text' && typeof p.text === 'string' && p.text).map((p) => p.text as string)
   const files: any[] = []
@@ -865,5 +870,6 @@ export function promptBody(legacyBody: any): { prompt: any; id?: string; deliver
     agents: agents.length ? agents : undefined
   })
   const id = typeof legacyBody?.messageID === 'string' && legacyBody.messageID.startsWith('msg_') ? legacyBody.messageID : undefined
-  return clean({ prompt, id, delivery: 'steer' as const, resume: legacyBody?.noReply ? false : undefined })
+  const delivery = legacyBody?.delivery === 'queue' ? 'queue' as const : 'steer' as const
+  return clean({ prompt, id, delivery, resume: legacyBody?.noReply ? false : undefined })
 }

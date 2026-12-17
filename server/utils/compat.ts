@@ -232,7 +232,9 @@ function legacyCapabilities(version?: string): Capabilities {
     questions: true,
     permissions: true,
     todos: true,
-    cost: true
+    cost: true,
+    // legacy servers hand every prompt straight to the run: no inbox
+    inbox: false
   }
 }
 
