@@ -23,8 +23,14 @@ const props = defineProps<{
   mcpLoading?: boolean
   queueLength?: number
   commands?: Array<{ name: string; description?: string }>
-  /** put text into the input (edit-and-resend) */
-  seed?: { text: string; ts: number } | null
+  /** put text (and its attachments) into the input, e.g. to edit a recalled prompt */
+  seed?: {
+    text: string
+    ts: number
+    files?: Array<{ mime: string; filename: string; url: string; size?: number }>
+    /** `@` mentions to restore next to the text (file/agent picker selections) */
+    picked?: PickedMention[]
+  } | null
 }>()
 
 const emit = defineEmits<{
@@ -37,8 +43,12 @@ const emit = defineEmits<{
     files?: Array<{ mime: string; filename: string; url: string }>
     /** `@` mentions: file/agent parts sent after the text, like opencode does */
     parts?: Array<Record<string, unknown>>
+    /** `steer` injects into the run in flight; `queue` waits for the agent to finish */
+    delivery?: 'steer' | 'queue'
   }]
   abort: []
+  /** the seed above was put into the input: the parent can drop it */
+  seedConsumed: []
   refreshProviders: []
 }>()
 const toast = useToast()
@@ -267,7 +277,7 @@ watch([disabledServers, disabledTools], () => {
   if (!same) activeGroup.value = ''
 }, { deep: true })
 
-function send() {
+function send(delivery?: 'steer' | 'queue') {
   const value = text.value.trim()
   if (!value && !attachments.value.length) return
 
@@ -309,7 +319,8 @@ function send() {
     files: attachments.value.length
       ? attachments.value.map(({ mime, filename, url }) => ({ mime, filename, url }))
       : undefined,
-    parts: mentioned.length ? mentioned : undefined
+    parts: mentioned.length ? mentioned : undefined,
+    delivery
   })
   text.value = ''
   attachments.value = []
@@ -321,6 +332,11 @@ function send() {
 const attachments = ref<Array<{ mime: string; filename: string; url: string; size: number }>>([])
 const fileInput = ref<HTMLInputElement>()
 const MAX_FILE = 10 * 1024 * 1024
+/**
+ * Bumped whenever the draft is replaced from outside (a recalled prompt). A
+ * file read started for the previous draft must not land in the new one.
+ */
+let draftGeneration = 0
 
 function pickFiles() {
   fileInput.value?.click()
@@ -343,7 +359,11 @@ function addFiles(files: Iterable<File>) {
       ? file.name
       : `pasted ${stamp}.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`
     const reader = new FileReader()
+    const generation = draftGeneration
     reader.onload = () => {
+      // the draft was replaced while this read was in flight (a recall clears
+      // attachments): the old file must not reappear in the new prompt
+      if (generation !== draftGeneration) return
       attachments.value.push({ mime: file.type || 'application/octet-stream', filename, url: String(reader.result), size: file.size })
     }
     reader.readAsDataURL(file)
@@ -373,15 +393,13 @@ const preview = ref<{ url: string; filename: string } | null>(null)
 
 defineExpose({ addFiles })
 
-// ---- slash-command autocomplete ----
+// ---- slash-command autocomplete: fuzzy match, ranked (see useSlashCommands) ----
 const slashMatches = computed(() => {
   const value = text.value
   if (!value.startsWith('/') || value.includes('\n')) return []
-  const firstToken = value.slice(1).split(' ')[0] || ''
   if (value.includes(' ')) return [] // command chosen, user is typing arguments
-  return (props.commands || [])
-    .filter((c) => c.name.toLowerCase().startsWith(firstToken.toLowerCase()))
-    .slice(0, 8)
+  const firstToken = value.slice(1).split(' ')[0] || ''
+  return slashCommandMatches(props.commands || [], firstToken)
 })
 
 function pickCommand(name: string) {
@@ -389,12 +407,13 @@ function pickCommand(name: string) {
   ;(document.activeElement as HTMLElement)?.blur?.()
 }
 
-watch(() => props.seed, (seed) => {
-  if (seed?.text) {
-    text.value = seed.text
-    nextTick(() => (document.querySelector('textarea') as HTMLTextAreaElement | null)?.focus())
-  }
-})
+/** Byte length of a data URL payload, for the "x KB" hint on a restored file. */
+function dataUrlSize(url: string) {
+  const comma = url.indexOf(',')
+  if (comma < 0) return 0
+  const payload = url.slice(comma + 1)
+  return url.slice(0, comma).includes(';base64') ? Math.floor(payload.length * 0.75) : payload.length
+}
 
 // ---- `@` mentions: files, folders and agents (like opencode's TUI) ----
 const inputRef = ref<{ $el?: HTMLElement } | null>(null)
@@ -403,6 +422,28 @@ const picked = ref<PickedMention[]>([])
 const dismissedAt = ref<number | null>(null)
 const activeMention = ref(0)
 const { files: fileHits, loading: filesLoading, search: searchFiles } = useMentionSearch(() => props.directory)
+
+// ---- recalled prompts: replace the whole draft, including on mount ----
+// (the composer unmounts while an agent question is open, so a seed set during
+// that gap must be applied when it mounts, not only when the prop changes)
+watch(() => props.seed, (seed) => {
+  if (!seed) return
+  applySeed(seed)
+}, { immediate: true })
+
+function applySeed(seed: NonNullable<typeof props.seed>) {
+  // the seed replaces the whole draft: a recalled prompt with no attachments
+  // must not inherit the files of the one recalled before it — not even a file
+  // that is still being read (its `onload` would append it to the new draft)
+  draftGeneration++
+  text.value = seed.text ?? ''
+  attachments.value = (seed.files ?? []).map((f) => ({ ...f, size: f.size ?? dataUrlSize(f.url) }))
+  // `@` mentions are parts, not text: their picker selections must come back
+  // too, or resending would drop the file/agent parts opencode was given
+  picked.value = (seed.picked ?? []).map((p) => ({ ...p }))
+  emit('seedConsumed')
+  nextTick(() => textareaEl()?.focus())
+}
 
 function textareaEl() {
   return inputRef.value?.$el?.querySelector('textarea') as HTMLTextAreaElement | null
@@ -582,7 +623,7 @@ const help = computed(() => ({
 const keysHelp = [
   '| Key | Does |',
   '| --- | --- |',
-  '| `Enter` | send (queued while the agent works) |',
+  '| `Enter` | send — steers the run in flight, queues a follow-up when idle |',
   '| `Shift+Enter` | new line |',
   '| `Tab` / `Shift+Tab` | next / previous agent (when no list is open) |',
   '| `Up` / `Down` | earlier prompts (at the start / end of the input) |',
@@ -648,7 +689,8 @@ function onKeydown(e: KeyboardEvent) {
   // `repeat`: a held Enter fires keydown again and again - one send is enough
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.repeat) {
     e.preventDefault()
-    send()
+    // like the TUI: Enter steers the run in flight, Shift-free is the default lane
+    send(props.busy ? 'steer' : undefined)
   }
 }
 </script>
@@ -1070,16 +1112,42 @@ function onKeydown(e: KeyboardEvent) {
           />
         </Transition>
         <Transition name="oc-swap" mode="out-in">
+          <!-- busy: steer injects into the run, follow-up waits for it (pi's split) -->
+          <div v-if="busy" key="busy" class="flex items-center gap-1 shrink-0">
+            <UButton
+              color="primary"
+              variant="soft"
+              size="xs"
+              icon="i-lucide-corner-up-right"
+              label="Steer"
+              class="oc-tap pointer-coarse:px-3"
+              :disabled="!text.trim() && !attachments.length"
+              title="Deliver as soon as the current tool call finishes — redirects the running agent"
+              @click="send('steer')"
+            />
+            <UButton
+              color="neutral"
+              variant="soft"
+              size="xs"
+              icon="i-lucide-list-plus"
+              label="Follow-up"
+              class="oc-tap pointer-coarse:px-3"
+              :disabled="!text.trim() && !attachments.length"
+              title="Queue this message and send it once the agent has finished"
+              @click="send('queue')"
+            />
+          </div>
           <UButton
-            :key="busy ? 'queue' : 'send'"
-            :color="busy ? 'neutral' : 'primary'"
-            :variant="busy ? 'soft' : 'solid'"
+            v-else
+            key="send"
+            color="primary"
+            variant="solid"
             size="xs"
-            :icon="busy ? 'i-lucide-list-plus' : 'i-lucide-send'"
-            :label="busy ? 'Queue' : 'Send'"
+            icon="i-lucide-send"
+            label="Send"
             class="oc-tap shrink-0 pointer-coarse:px-3"
             :disabled="!text.trim() && !attachments.length"
-            @click="send"
+            @click="send()"
           />
         </Transition>
       </div>

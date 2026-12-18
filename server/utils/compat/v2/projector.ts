@@ -605,15 +605,51 @@ export function createProjector(opts: ProjectorOptions = {}): Projector {
     }
     if (type === 'session.inbox.enqueued' && s) {
       if (typeof d.inboxID === 'string' && d.item) (s.inbox ??= new Map()).set(d.inboxID, d.item)
+      // the UI shows admitted prompts that are still waiting for their slot
+      // (steers in particular) until `delivered` puts them in the conversation
+      if (typeof d.inboxID === 'string') {
+        const item = d.item && typeof d.item === 'object' ? d.item : {}
+        const payload = item.payload && typeof item.payload === 'object' ? item.payload : {}
+        out.push({
+          type: 'prompt.queued',
+          properties: {
+            sessionID: s.id,
+            inboxID: d.inboxID,
+            delivery: item.delivery === 'queue' ? 'queue' : 'steer',
+            type: item.type ?? 'user',
+            text: typeof payload.text === 'string' ? payload.text : '',
+            files: Array.isArray(payload.files) ? payload.files : undefined,
+            // `@` mentions: another tab's steer has no local payload to recall
+            // from, so its file/agent parts must travel with the event
+            agents: Array.isArray(payload.agents) ? payload.agents : undefined
+          },
+          directory: dir
+        })
+      }
       return out
     }
     if (type === 'session.inbox.cancelled' && s) {
       s.inbox?.delete(d.inboxID)
+      if (typeof d.inboxID === 'string') {
+        out.push({
+          type: 'prompt.dequeued',
+          properties: { sessionID: s.id, inboxID: d.inboxID },
+          directory: dir
+        })
+      }
       return out
     }
     if (type === 'session.inbox.delivered' && s) {
       const item = s.inbox?.get(d.inboxID)
       s.inbox?.delete(d.inboxID)
+      // the UI drops its pending row before the message lands in the transcript
+      if (typeof d.inboxID === 'string') {
+        out.push({
+          type: 'prompt.delivered',
+          properties: { sessionID: s.id, inboxID: d.inboxID },
+          directory: dir
+        })
+      }
       // joined after the enqueue: the stored message arrives with the next REST load
       if (!item || typeof d.inboxID !== 'string') return out
       const payload = item.payload && typeof item.payload === 'object' ? item.payload : item

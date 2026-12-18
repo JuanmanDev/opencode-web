@@ -105,12 +105,26 @@ export function useOpencodeApi(directory?: MaybeRefOrGetter<string | undefined>)
     diff: (id: string) =>
       ocFetch<unknown>(`${BASE}/session/${id}/diff`, { query: q() }),
 
+    /**
+     * Take a prompt back out of the session inbox before the run picks it up.
+     * An inbox cancel is a no-op on servers that never hold prompts there.
+     */
+    cancelInbox: (id: string, inboxID: string) =>
+      ocFetch(`${BASE}/session/${id}/inbox/${encodeURIComponent(inboxID)}`, {
+        method: 'DELETE',
+        query: q()
+      }),
+
     prompt: (id: string, body: {
       parts: Array<Record<string, unknown>>
       model?: { providerID: string; modelID: string }
       agent?: string
       variant?: string
       tools?: Record<string, boolean>
+      /** `steer`: inject when the running tool call finishes; `queue`: after the agent is idle */
+      delivery?: 'steer' | 'queue'
+      /** client-chosen message id (`msg_…`): the admission events echo it back */
+      messageID?: string
     }) =>
       ocFetch(`${BASE}/session/${id}/message`, {
         method: 'POST',

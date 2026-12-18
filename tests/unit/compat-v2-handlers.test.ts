@@ -86,7 +86,9 @@ describe('capabilities and routing', () => {
       questions: true,
       permissions: true,
       todos: true,
-      cost: false
+      cost: false,
+      // 1.18/1.19 have no inbox: a steer is handed straight to the run
+      inbox: false
     })
   })
 
