@@ -21,7 +21,7 @@
   "dependencies": {
     "@nuxt/ui": "^4.13.2",
     "isomorphic-dompurify": "^4.10.0",
-    "marked": "^18.4.1",
+    "marked": "^18.4.2",
     "nuxt": "^4.7.1",
     "tailwindcss": "^4.3.5"
   },
