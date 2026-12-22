@@ -6,6 +6,7 @@ playwright-report-compat
 .output
 .data
 dist
+*.exe
 .env
 .DS_Store
 *.log

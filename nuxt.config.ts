@@ -75,6 +75,7 @@ export default defineNuxtConfig(withDemo({
     }
   },
   nitro: {
+    preset: process.env.NITRO_PRESET || undefined,
     // keep proxy responses unbuffered for SSE
     routeRules: {
       '/api/opencode/event': { cache: false }
