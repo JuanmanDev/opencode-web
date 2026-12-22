@@ -1,25 +1,28 @@
 # --- build stage ---
-# runs on the build host's own platform: the Nitro output is plain JavaScript,
-# so multi-arch images don't need to run npm under emulation
-FROM --platform=$BUILDPLATFORM node:24-alpine AS build
+# Do NOT use --platform=$BUILDPLATFORM: `bun build --compile --aot` emits
+# native machine code for the architecture executing the build.
+FROM oven/bun:1-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json* ./
-RUN npm ci --no-audit --no-fund
+RUN bun install --ignore-scripts
 COPY . .
-RUN npm run build
+RUN bun --bun run postinstall && bun run build:aot
 
 # --- runtime stage ---
-FROM node:24-alpine
+FROM alpine:3.21
+RUN apk add --no-cache libstdc++ libgcc ca-certificates
 WORKDIR /app
 ENV NODE_ENV=production \
     NITRO_PORT=3000 \
     NITRO_HOST=0.0.0.0
-COPY --from=build --chown=node:node /app/.output ./.output
+RUN addgroup -S app && adduser -S -G app app \
+ && mkdir -p /app/.data \
+ && chown app:app /app/.data
+COPY --from=build --chown=app:app /app/dist/opencode-web ./opencode-web
 # project metadata, favorites and MCP presets live in /app/.data: mount a
-# volume there. Pre-created so a fresh named volume inherits node ownership.
-RUN mkdir -p /app/.data && chown node:node /app/.data
-USER node
+# volume there. Pre-created so a fresh named volume inherits non-root ownership.
+USER app
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD wget -qO- http://127.0.0.1:${NITRO_PORT}/api/health || exit 1
-CMD ["node", ".output/server/index.mjs"]
+CMD ["./opencode-web"]
